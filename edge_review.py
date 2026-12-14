@@ -1,5 +1,4 @@
 """Direct manipulation of two reference edges on the main PhotoRect canvas."""
-import cv2
 import numpy as np
 
 from photo_core import is_valid_quad
@@ -8,6 +7,7 @@ from two_sides import (align_frame, corresponding_sides, fit_two_sides,
                        pair_error, resize_side, suggest_pair)
 
 GOLD = '#ffc249'
+ADJUST_NOTE = 'Жёлтые края закреплены. Тяни синие за квадраты. Ctrl — сменить пару. Enter — готово, Esc — отмена.'
 
 
 def hit_side(points, pointer, radius=15):
@@ -29,19 +29,7 @@ class SideEditor:
         self.drag = None
         self.pending = None
         self.changed = False
-        self.neighbors = []
-        if app._is_scan():
-            for i,frame in enumerate(app.border_candidates):
-                if i!=app.candidate_index:
-                    other = frame.corners*self.factor
-                    overlap = cv2.intersectConvexConvex(self.original,other)[0]
-                    self.neighbors.append((other,overlap+max(1.,.0001*cv2.contourArea(other))))
         self.suggest()
-
-    def allowed(self,rect):
-        return is_valid_quad(rect/self.factor) and all(
-            cv2.intersectConvexConvex(rect,neighbor)[0]<=limit
-            for neighbor,limit in self.neighbors)
 
     def suggest(self):
         self.mode = 'pick'
@@ -183,8 +171,10 @@ class SideEditor:
             else:
                 selected = tuple(self.selected)
                 rect = align_frame(app._full_quad(),selected,self.shape)
-            if not self.allowed(rect):
-                raise ValueError('Рамка слишком мала или заходит на соседнее фото. Уточни края.')
+            # Manual frames may overlap. Keep the automatic detector's
+            # separation rules independent of explicit user adjustments.
+            if not is_valid_quad(rect/self.factor):
+                raise ValueError('Рамка слишком мала. Уточни стороны.')
         except ValueError as exc:
             if self.mode=='points':
                 self.points.pop()
@@ -206,7 +196,7 @@ class SideEditor:
         app.curves = None
         self.update_rect(rect)
         if self.pending is None:app._recompute_preview()
-        app.status_var.set('Жёлтые края закреплены. Тяни синие за квадраты. Ctrl — сменить пару. Enter — готово, Esc — отмена.')
+        app.status_var.set(ADJUST_NOTE)
         return True
 
     def update_rect(self,rect):
@@ -233,7 +223,7 @@ class SideEditor:
             app.status_var.set('Нажми на линию рамки или маркер в середине стороны.')
             return
         ctrl = bool(getattr(e,'state',0)&4)
-        if self.auto and not ctrl and i not in self.selected:
+        if (self.auto or (ctrl and self.mode=='adjust')) and i not in self.selected:
             self.pending = (i,np.array([e.x,e.y]))
             return
         if self.mode=='adjust' and not ctrl:
@@ -260,7 +250,7 @@ class SideEditor:
         if self.pending is not None:
             i,start = self.pending
             if np.linalg.norm(np.array([e.x,e.y])-start)<3:return
-            ready = self.lock()
+            ready = self.mode=='adjust' or self.lock()
             self.pending = None
             if not ready:return
             self.drag = (i,self.app._full_quad(),start)
@@ -268,7 +258,20 @@ class SideEditor:
         app = self.app
         i,base,start = self.drag
         delta = (np.array([e.x,e.y])-start)*self.factor/app.left_mapping[2]
-        rect = resize_side(base,i,delta,self.shape,self.allowed,max(16.,12.*self.factor.max()))
+        rect = resize_side(base,i,delta,self.shape,locked=self.selected,
+                           min_length=max(16.,12.*self.factor.max()))
+        edge = base[(i+1)%4]-base[i]
+        normal = np.float64([-edge[1],edge[0]])/np.linalg.norm(edge)
+        blocked = abs((rect[i]-base[i]-delta)@normal) > self.factor.max()/app.left_mapping[2]
+        if not is_valid_quad(rect/self.factor):
+            app.status_var.set('Достигнут минимальный размер рамки.')
+            return
+        if blocked:
+            note = ('Достигнут минимальный размер рамки.' if delta@normal>0 else
+                    'Достигнут край скана. Потяни границу внутрь рамки.')
+        else:
+            note = ADJUST_NOTE
+        app.status_var.set(note)
         self.update_rect(rect)
         app._draw_left()
         if app.preview_job is not None:app.root.after_cancel(app.preview_job)
@@ -283,6 +286,7 @@ class SideEditor:
             i,_ = self.pending
             self.pending = None
             self.auto = None
+            self.mode = 'pick'
             self.selected = [i]
             self.app.status_var.set('Выбери ещё одну сторону.')
             self.app._draw_left()

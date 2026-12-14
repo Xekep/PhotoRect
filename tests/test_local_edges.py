@@ -158,8 +158,35 @@ def test_suggest_only_reliable_edges():
         align_frame(q,(1,3),(420,360))
 
 
-def test_slide_cannot_cross_neighbor():
+def test_slide_to_the_scan_boundary_and_back():
     from two_sides import resize_side
     rect=np.float32([[10,10],[210,10],[210,400],[10,400]])
-    after=resize_side(rect,1,[470.,0],(680,800),lambda q:q[:,0].max()<=239.)
-    assert 238.99<after[:,0].max()<=239.
+    expanded=resize_side(rect,1,[1000.,0],(680,800))
+    assert np.all(expanded[[1,2],0]==799)
+    restored=resize_side(expanded,1,[-589.,0],(680,800))
+    np.testing.assert_array_equal(restored,rect)
+
+
+@pytest.mark.parametrize('mirror',[False,True])
+def test_corner_slides_along_scan_while_dragging_bottom(mirror):
+    # Left or right bottom corner on the scanner wall at the start of a drag.
+    from two_sides import resize_side
+    frame=np.float32([[8,10],[808,26],[800,426],[0,410]])
+    locked=(0,1)
+    if mirror:
+        frame=frame[[1,0,3,2]]
+        frame[:,0]=900-frame[:,0]
+        locked=(0,3)
+    result=resize_side(frame,2,[0,150],(730,901),locked=locked)
+    assert np.min(result[2:,1]-frame[2:,1])>149
+    assert abs(result[2 if mirror else 3,0]-(900 if mirror else 0))<.001
+    fixed=0 if mirror else 1
+    np.testing.assert_array_equal(frame[fixed],result[fixed])
+    edges=np.roll(result,-1,axis=0)-result
+    assert abs(edges[0]@edges[1])<.05
+    np.testing.assert_allclose(edges[0],-edges[2],atol=.001)
+    stop=resize_side(frame,2,[0,1400],(730,901),locked=locked)
+    assert stop[:,1].max()==729
+    # Opposite reference edges must never be shifted.
+    opposite=resize_side(frame,2,[0,150],(730,901),locked=(1,3))
+    np.testing.assert_allclose(opposite,frame,atol=.001)

@@ -228,6 +228,47 @@ with tempfile.TemporaryDirectory() as tmp:
     app.undo()
     wait()
     assert np.array_equal(original,app.quad)
+    # Slightly overlapping prints. Squaring the top/right edges increases
+    # the initial overlap even before the first mouse move.
+    from dataclasses import replace
+    old_frames=app.border_candidates
+    upper=np.float32([[0,10],[810,25],[802,489],[0,462]])
+    lower=np.float32([[9,464],[530,474],[530,910],[0,910]])
+    app.border_candidates=[replace(f,corners=q) for f,q in zip(old_frames,[upper,lower])]
+    app.quad=upper.copy()
+    app._recompute_preview()
+    for manual in (False,True):
+        app.two_button.invoke()
+        wait()
+        assert app.side_editor.auto==(0,1)
+        if manual:
+            for side in (0,1):
+                e=edge_event(side,4)
+                app._corner_start(e)
+                app._corner_finish(e)
+        e=edge_event(2,4 if manual else 0)
+        app._corner_start(e)
+        drag=SimpleNamespace(x=e.x,y=e.y+32)
+        app._corner_drag(drag)
+        app._corner_finish(drag)
+        wait()
+        assert app.side_editor.mode=='adjust' and app.side_editor.selected==[0,1]
+        assert cv2.intersectConvexConvex(app.quad,lower)[0]>.12*cv2.contourArea(lower)
+        locked=app.quad[1].copy()
+        e=edge_event(3)
+        app._corner_start(e)
+        drag=SimpleNamespace(x=e.x+20,y=e.y)
+        app._corner_drag(drag)
+        app._corner_finish(drag)
+        assert app.quad[3,0]>40
+        np.testing.assert_allclose(app.quad[1],locked,atol=.01)
+        np.testing.assert_array_equal(app.border_candidates[1].corners,lower)
+        app.side_cancel.invoke()
+        wait()
+        np.testing.assert_array_equal(app.quad,upper)
+    app.border_candidates=old_frames
+    app.quad=original.copy()
+    app._recompute_preview()
     app.quad[0]+=3
     changed=app.quad.copy()
     app.next_candidate()

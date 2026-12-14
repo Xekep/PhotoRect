@@ -1,7 +1,6 @@
 """Rectangular deskew for prints clipped by the edges of a flatbed scan."""
 import math
 import numpy as np
-import cv2
 
 
 def _inscribe(axis, limits, size):
@@ -153,33 +152,43 @@ def corresponding_sides(q, segments):
     return tuple(result)
 
 
-def resize_side(rect, index, delta, shape, allowed=None, min_length=16.):
-    """Translate one edge along its normal, clamping both endpoints to the scan."""
-    base = np.asarray(rect,np.float64)
+def resize_side(rect, index, delta, shape, *, min_length=16., locked=()):
+    """Move one side, preserving the reference lines and staying inside the scan."""
+    base = np.array(rect,np.float64,copy=True)
     ids = [index,(index+1)%4]
     a,b = base[ids]
-    normal = np.array([a[1]-b[1],b[0]-a[0]])/np.linalg.norm(b-a)
+    length = np.linalg.norm(b-a)
+    normal = np.array([a[1]-b[1],b[0]-a[0]])/length
     depth = (base[(index+2)%4]-a)@normal
     amount = min(float(np.dot(delta,normal)),max(0.,depth-min_length))
     move = normal*amount
-    h,w = shape[:2]
+    limits = np.array(shape[1::-1])-1
+
+    # On a tilted scan, a corner can contact a side wall long before the
+    # dragged edge reaches its own limit. Let that corner slide along the wall
+    # by shortening the other free side's distance to its opposite reference.
+    # Only compensate lateral motion: never sacrifice a large part of the
+    # frame for a tiny drag into the end of the scan.
+    slide = None
+    slack = np.zeros((2,2))
+    if amount<0 and len(locked)==2 and index not in locked:
+        for endpoint,side in enumerate(((index-1)%4,(index+1)%4)):
+            if side in locked:continue
+            tangent = (b-a)/length if endpoint==0 else (a-b)/length
+            axis = int(np.argmax(abs(tangent)))
+            if tangent[axis]*move[axis]<0:
+                slack[endpoint,axis] = abs(tangent[axis])*max(0.,length-min_length)
+                slide = (ids[endpoint],side,axis,tangent)
+
     fraction = 1.
-    for d,limit in enumerate([w-1,h-1]):
+    for d,limit in enumerate(limits):
         if abs(move[d])>1e-10:
-            space = limit-max(a[d],b[d]) if move[d]>0 else min(a[d],b[d])
-            fraction = min(fraction,max(0.,space/abs(move[d])))
-    def proposed(t):
-        out = base.copy()
-        out[ids] += move*t
-        return out.astype(np.float32)
-    result = proposed(fraction)
-    if allowed is not None and not allowed(result):
-        lo,hi = 0.,fraction
-        for _ in range(18):
-            f = (lo+hi)*.5
-            if allowed(proposed(f)):
-                lo = f
-            else:
-                hi = f
-        result = proposed(lo)
-    return result
+            space = limit-base[ids,d] if move[d]>0 else base[ids,d]
+            fraction = min(fraction,max(0.,min(space+slack[:,d])/abs(move[d])))
+    base[ids] += move*fraction
+    if slide is not None:
+        corner,side,axis,tangent = slide
+        position = base[corner,axis]
+        shift = (np.clip(position,0.,limits[axis])-position)/tangent[axis]
+        base[[side,(side+1)%4]] += tangent*shift
+    return np.clip(base,0.,limits).astype(np.float32)
