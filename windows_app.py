@@ -9,7 +9,7 @@ def check_bundle():
     import numpy as np
     from tkinterdnd2 import TkinterDnD
     from photo_cleaner import PhotoRectApp
-    from photo_core import export_image, load_rgb, inpaint_image, photo_quad_candidates
+    from photo_core import export_image, load_rgb, inpaint_image, photo_quad_candidates, rotate_result
     import studio_ui
 
     root = TkinterDnD.Tk()
@@ -34,7 +34,7 @@ def check_bundle():
                 assert decoded.shape == image.shape
                 if mode != 'jpeg':
                     assert np.array_equal(decoded, image), mode
-            img16 = image.astype(np.uint16)*257
+            img16 = rotate_result(image.astype(np.uint16)*257,-1)
             path = base/'16-bit.jpg'
             export_image(path, img16, 'lossless')
             assert np.array_equal(load_rgb(path), img16)

@@ -323,11 +323,12 @@ def photo_quad_candidates(image, max_side=1050, maximum=5):
         image=cv2.convertScaleAbs(image,alpha=1/257)
     scan_gray=cv2.cvtColor(image,cv2.COLOR_RGB2GRAY) if image.ndim==3 else image
     from scan_boundary import scan_photo_quads, _refine
-    from scan_layout import prints
+    from scan_layout import prints, separate_small_prints
     scan_quads=scan_photo_quads(scan_gray)
     extra=prints(scan_gray,image if image.ndim==3 else None)
     if len(extra)>len(scan_quads) and len(extra)>=2:
         scan_quads=[_refine(scan_gray,q) for q in extra]
+        separate_small_prints(scan_quads)
         scan_quads.sort(key=lambda q:(round(float(q[:,1].mean())/(scan_gray.shape[0]*.06)),
                                      float(q[:,0].mean())))
     if scan_quads:

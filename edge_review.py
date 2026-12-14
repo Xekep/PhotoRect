@@ -147,6 +147,7 @@ class SideEditor:
                 c.create_text(x,y,text=str(i+1),font=MONO,fill='black' if i in self.selected else 'white')
         if self.mode=='adjust':
             w,h = app._full_size()
+            if app.rotate_count%2:w,h=h,w
             dx,dy = app._full_quad()[1]-app._full_quad()[0]
             angle = np.degrees(np.arctan2(dy,dx))
             note = f'{w} × {h}  ·  {angle:+.1f}°'

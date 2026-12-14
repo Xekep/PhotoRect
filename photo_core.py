@@ -115,7 +115,7 @@ def export_image(path, image, mode):
         raise ValueError('Для 16 бит выбери PNG, TIFF или JPEG без потерь.')
     if mode == 'lossless':
         colors = dict(colorspace='RGB',outcolorspace='RGB') if image.ndim==3 else {}
-        packed = imagecodecs.jpeg_encode(image,lossless=True,predictor=1,**colors)
+        packed = imagecodecs.jpeg_encode(np.ascontiguousarray(image),lossless=True,predictor=1,**colors)
     else:
         params = {
             'png': [cv2.IMWRITE_PNG_COMPRESSION, 8],
@@ -418,6 +418,27 @@ def draw_strokes(shape: tuple[int,int], strokes: list[dict], auto: np.ndarray | 
             cv2.circle(result,q,radius,color,-1,cv2.LINE_8)
     return result, clones
 
+
+
+def rotate_result(image, turns):
+    """Quarter turns are lossless views. Export codecs handle packed pixels."""
+    return np.rot90(image, turns) if turns % 4 else image
+
+
+def rotate_point(point, turns):
+    """Normalized coordinates, with (0, 0) in the top left."""
+    x,y = point
+    for _ in range(turns % 4):
+        x,y = y,1-x
+    return [x,y]
+
+
+def result_viewport(shape, rect, turns):
+    """Map a rotated viewport back to an unrotated mask without a full copy."""
+    h,w = shape[:2]
+    x,y,dx,dy = rect
+    return ((x,y,dx,dy), (w-y-dy,x,dy,dx),
+            (w-x-dx,h-y-dy,dx,dy), (y,h-x-dx,dy,dx))[turns % 4]
 
 
 def draw_strokes_crop(full_shape: tuple[int,int], rect: tuple[int,int,int,int],

@@ -1,2 +1,2 @@
 """Release version shared by the UI and the Windows build."""
-VERSION = '2.5.1'
+VERSION = '2.5.2'

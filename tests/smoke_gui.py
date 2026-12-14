@@ -136,6 +136,34 @@ with tempfile.TemporaryDirectory() as tmp:
     app.save_image()
     wait()
     assert export.exists()
+    straight = photo_core.load_rgb(export)
+    source,work,quad=app.src_full,app.src_work,app.quad.copy()
+    app.rotate(-1)
+    wait()
+    assert app.src_full is source and app.src_work is work and np.array_equal(app.quad,quad)
+    app.save_image()
+    wait()
+    assert np.array_equal(photo_core.load_rgb(export),np.rot90(straight,-1))
+    app.zoom_var.set('100%')
+    app._draw_right()
+    wait()
+    x0,y0,scale,sx,sy,width,height=app.right_mapping
+    assert (width,height)==straight.shape[:2]
+    pt=app._normalized(app.right_mapping,x0+30,y0+40)
+    np.testing.assert_allclose(pt,[(sy+40)/(height-1),1-(sx+30)/(width-1)])
+    app._paint_start(SimpleNamespace(x=x0+30,y=y0+40,state=1,num=1))
+    np.testing.assert_allclose(app.clone_anchor,pt)
+    app.zoom_var.set('Вписать')
+    app._draw_right()
+    photo_core.save_project(project_path,app._project_data(project_path))
+    app.load_project_file(str(project_path))
+    wait()
+    assert app.rotate_count==3 and app.src_full.shape==source.shape
+    app.zoom_var.set('100%')
+    app._draw_right()
+    wait()
+    app.zoom_var.set('Вписать')
+    app._draw_right()
     print('GUI smoke OK; TIFF output',app.full_repaired.shape)
     # Scan edits survive switching, saving and reopening the project.
     sheet=np.full((920,1240,3),245,np.uint8)
@@ -205,7 +233,10 @@ with tempfile.TemporaryDirectory() as tmp:
     app.next_candidate()
     app.next_candidate()
     assert np.allclose(app.quad,changed)
+    app.rotate(-1)
     app.next_candidate()
+    wait()
+    assert app.rotate_count==0
     photo_core.save_project(project_path,app._project_data(project_path))
     app.load_project_file(str(project_path))
     wait()
@@ -215,13 +246,22 @@ with tempfile.TemporaryDirectory() as tmp:
     app.format_var.set(photo_core.FORMATS['lossless'][0])
     app.save_scan()
     wait()
-    assert len(list(Path(tmp).glob('*.jpg')))==2
+    saved=sorted(Path(tmp).glob('*.jpg'))
+    assert len(saved)==2
+    for i,frame in enumerate(app._scan_frames()):
+        expected=photo_core.rectify(sheet,frame.corners)
+        if i==0:expected=np.rot90(expected,-1)
+        np.testing.assert_array_equal(photo_core.load_rgb(saved[i]),expected)
     app.auto_scratch()
     wait()
     assert app.auto_mask_enabled
+    original_mask=app.auto_mask_full
+    original_frames=[f.corners.copy() for f in app._scan_frames()]
     app.rotate(1)
     wait()
-    assert app.rotate_count==1
+    assert app.rotate_count==1 and app.auto_mask_full is original_mask
+    assert app.candidate_index==1
+    assert all(np.array_equal(x,y.corners) for x,y in zip(original_frames,app._scan_frames()))
     app.undo()
     wait()
     assert app.rotate_count==0

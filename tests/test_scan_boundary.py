@@ -65,5 +65,37 @@ class ScanBoundaryTests(unittest.TestCase):
         self.assertLess(np.linalg.norm(proposals[0].corners-expected,axis=1).max(),5)
 
 
+def test_recover_partial_print_and_detach_touching_portrait():
+    from scan_layout import _recover_layout
+    def box(x,y,x2,y2):
+        return np.float32([[x,y],[x2,y],[x2,y2],[x,y2]])
+    gray=np.full((1000,800),241,np.uint8)
+    full=box(0,20,421,304)
+    small=box(341,397,471,577)
+    right=box(472,181,799,581)
+    left=box(0,345,326,614)
+    base=box(20,628,340,999)
+    for shape,value in ((full,87),(small,104),(right,199),(left,164),(base,110)):
+        cv2.fillConvexPoly(gray,np.int32(shape),value)
+    gray[240:465,520:680]=75
+    # The first pass returned a fragment plus a bounding box joining two prints.
+    guess=[box(190,20,421,166),box(341,181,799,581),left,base]
+    recovered=_recover_layout(gray,None,guess)
+    assert len(recovered)==5
+    for q in [full,small,right,left,base]:
+        assert min(np.linalg.norm(q-p,axis=1).max() for p in recovered)<14
+
+
+def test_straighten_shared_boundary_only_on_large_neighbor():
+    from scan_layout import separate_small_prints
+    large=np.float32([[304,50],[650,50],[650,520],[293,520]])
+    small=np.float32([[142,240],[300,240],[300,460],[142,460]])
+    old=small.copy()
+    assert cv2.intersectConvexConvex(small,large)[0]>0
+    separate_small_prints([large,small])
+    np.testing.assert_array_equal(old,small)
+    assert cv2.intersectConvexConvex(small,large)[0]==0
+
+
 if __name__ == '__main__':
     unittest.main()

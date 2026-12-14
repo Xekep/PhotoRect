@@ -38,7 +38,7 @@ from border_detector import QuadProposal
 from scan_edges import review_print
 from edge_review import SideEditor
 from angle_hint import draw_angle, loupe_position
-from photo_core import FORMATS, export_image, output_size
+from photo_core import FORMATS, export_image, output_size, rotate_result, rotate_point, result_viewport
 
 RATIOS = {
     'По контуру': None, '10×15 вертикально': 2/3, '10×15 горизонтально': 3/2,
@@ -79,7 +79,8 @@ class PhotoRectApp:
         self.auto_mask_enabled = False
         self.strokes: list[dict] = []
         self.undo_stack: list[dict] = []
-        self.rotate_count = 0
+        self.result_turns = {}
+        self.legacy_rotation = 0
         self.glare_enabled = False
         self.glare_second_path = None
         self.glare_aligned = None
@@ -278,7 +279,8 @@ class PhotoRectApp:
         self.src_full=src
         self.src_work=small
         self.source_path=str(Path(path).resolve())
-        self.rotate_count=0
+        self.result_turns={}
+        self.legacy_rotation=0
         self.strokes=[]
         self.undo_stack=[]
         self.scan_strokes={}
@@ -328,7 +330,8 @@ class PhotoRectApp:
                     auto=self.auto_mask_enabled,approved_auto=self.approve_auto_var.get(),
                     sensitivity=self.sensitivity_var.get(),
                     method=self.method_var.get(),radius=self.radius_var.get(),
-                    rotate=self.rotate_count,auto_mask=self.auto_mask_full,
+                    turns=self.result_turns.copy(),zoom_center=self.zoom_center[:],
+                    clone_anchor=self.clone_anchor,auto_mask=self.auto_mask_full,
                     glare_enabled=self.glare_enabled,glare_aligned=self.glare_aligned,
                     glare_mask=self.glare_mask,glare_second_path=self.glare_second_path)
 
@@ -345,19 +348,7 @@ class PhotoRectApp:
             return
         if not self.undo_stack:
             self.status_var.set('История пуста.');return
-        state=self.undo_stack[-1]
-        delta=(state['rotate']-self.rotate_count)%4
-        if delta:
-            source=self.src_full
-            def work(report):
-                rotated=np.rot90(source,delta).copy()
-                return rotated,fit_image(rotated,1900)[0]
-            def finish(result):
-                self.src_full,self.src_work=result
-                self._restore_state()
-            self._run('Отмена поворота',work,finish)
-        else:
-            self._restore_state()
+        self._restore_state()
 
     def _restore_state(self):
         state=self.undo_stack.pop()
@@ -365,7 +356,9 @@ class PhotoRectApp:
         self.scan_strokes=state['scan_strokes']
         self.border_candidates=state['candidates']
         self.candidate_index=state['index']
-        self.rotate_count=state['rotate']
+        self.result_turns=state['turns']
+        self.zoom_center=state['zoom_center']
+        self.clone_anchor=state['clone_anchor']
         self.quad=np.asarray(state['quad'],np.float32)
         self.curves=np.asarray(state['curves'],np.float32) if state.get('curves') is not None else None
         self.strokes=state['strokes']
@@ -449,6 +442,7 @@ class PhotoRectApp:
         self.manual_points=[]
         self.scan_strokes={}
         self.edge_cycles={}
+        self.result_turns={}
         self.border_candidates=candidates
         self.candidate_index=0
         if self.border_candidates:
@@ -624,6 +618,7 @@ class PhotoRectApp:
         h,w=self.src_work.shape[:2]
         if self._is_scan():
             self.border_candidates=[]
+            self.result_turns={}
             self.strokes=[]
         self.quad=np.float32([[0,0],[w-1,0],[w-1,h-1],[0,h-1]])
         self.curves=None
@@ -646,23 +641,19 @@ class PhotoRectApp:
         else:
             self.status_var.set('Ручная разметка отменена.')
 
+    @property
+    def rotate_count(self):
+        return self.result_turns.get(self._cycle_key(),0)
+
     def rotate(self,k):
         if self.src_full is None or self.worker_busy:return
-        src=self.src_full
-        def work(report):
-            rotated=np.rot90(src,k).copy()
-            small=fit_image(rotated,1900)[0]
-            report('Поиск контуров после поворота…')
-            return rotated,small,photo_quad_candidates(small,maximum=32)
-        def finish(result):
-            self._remember()
-            self.src_full,self.src_work,candidates=result
-            self.rotate_count=(self.rotate_count+k)%4
-            self._detect_corners(candidates)
-            self._invalidate_geometry()
-            self._recompute_preview()
-            self.status_var.set('Фото повёрнуто. Проверь углы и положение ретуши.')
-        self._run('Поворот фото',work,finish)
+        self._remember()
+        self.result_turns[self._cycle_key()]=(self.rotate_count+k)%4
+        self.zoom_center=rotate_point(self.zoom_center,k)
+        self._draw_right()
+        label=f'Фото №{self.candidate_index+1}' if self._is_scan() else 'Результат'
+        orientation=('без поворота','90° влево','180°','90° вправо')[self.rotate_count]
+        self.status_var.set(f'{label} · {orientation}. Оригинал и рамки сохранены.')
 
     def _schedule_render(self):
         if self.render_job is not None:self.root.after_cancel(self.render_job)
@@ -803,7 +794,7 @@ class PhotoRectApp:
     def _normalized(self,mapping,cx,cy):
         p=self._pixel(mapping,cx,cy)
         if p is None:return None
-        return [p[0]/max(1,mapping[5]-1),p[1]/max(1,mapping[6]-1)]
+        return rotate_point([p[0]/max(1,mapping[5]-1),p[1]/max(1,mapping[6]-1)],-self.rotate_count)
 
     def _curve_handles(self):
         if self.curves is None:
@@ -955,7 +946,7 @@ class PhotoRectApp:
         try:
             if self.zoom_var.get()=='Вписать':
                 arr=self._render_right_array(self.working_preview)
-                self._fit_canvas(c,arr,'right')
+                self._fit_canvas(c,rotate_result(arr,self.rotate_count),'right')
             else:
                 # At 100%/200% paint and inspect pixels at actual export resolution.
                 repaired=self.show_repair_var.get() and not self.painting
@@ -963,21 +954,21 @@ class PhotoRectApp:
                     self._prepare_zoom(repaired)
                     return
                 base=self.full_base
-                h,w=base.shape[:2]
+                h,w=rotate_result(base,self.rotate_count).shape[:2]
                 cw,ch=c.winfo_width(),c.winfo_height()
                 zoom=2 if self.zoom_var.get()=='200%' else 1
                 tw=max(1,min(w,int((cw-8)/zoom)))
                 th=max(1,min(h,int((ch-8)/zoom)))
                 sx=int(np.clip(round(self.zoom_center[0]*w-tw/2),0,max(0,w-tw)))
                 sy=int(np.clip(round(self.zoom_center[1]*h-th/2),0,max(0,h-th)))
-                if self.show_repair_var.get() and not self.painting:
-                    crop=display_rgb(self.full_repaired[sy:sy+th,sx:sx+tw])
-                else:
-                    crop=display_rgb(base[sy:sy+th,sx:sx+tw])
+                x,y,rw,rh=result_viewport(base.shape,(sx,sy,tw,th),self.rotate_count)
+                raw=self.full_repaired if repaired else base
+                crop=display_rgb(rotate_result(raw[y:y+rh,x:x+rw],self.rotate_count))
                 if self.show_mask_var.get():
-                    auto=self.auto_mask_full[sy:sy+th,sx:sx+tw] if (
+                    auto=self.auto_mask_full[y:y+rh,x:x+rw] if (
                         self.auto_mask_enabled and self.auto_mask_full is not None) else None
-                    mask=draw_strokes_crop((h,w),(sx,sy,tw,th),self.strokes,auto)
+                    mask=draw_strokes_crop(base.shape[:2],(x,y,rw,rh),self.strokes,auto)
+                    mask=rotate_result(mask,self.rotate_count)
                     if mask.any():
                         crop=crop.copy()
                         selected=mask>0
@@ -992,8 +983,9 @@ class PhotoRectApp:
             if self.clone_anchor is not None and self.right_mapping is not None:
                 mp=self.right_mapping
                 x0,y0,s,ox,oy,w,h=mp
-                px=x0+(self.clone_anchor[0]*(w-1)-ox)*s
-                py=y0+(self.clone_anchor[1]*(h-1)-oy)*s
+                ax,ay=rotate_point(self.clone_anchor,self.rotate_count)
+                px=x0+(ax*(w-1)-ox)*s
+                py=y0+(ay*(h-1)-oy)*s
                 c.create_line(px-9,py,px+9,py,fill='#63edb4',width=2)
                 c.create_line(px,py-9,px,py+9,fill='#63edb4',width=2)
         except Exception as exc:
@@ -1153,12 +1145,13 @@ class PhotoRectApp:
         h,w=self.src_work.shape[:2]
         q=self.quad.astype(np.float64);q[:,0]/=w;q[:,1]/=h
         return {
-            'version':2,'source':source,'rotate':self.rotate_count,
+            'version':2,'source':source,'rotate':self.legacy_rotation,
+            'result_turns':self.rotate_count,
             'quad_normalized':q.tolist(),'ratio':self.ratio_var.get(),
             'scan_index':self.candidate_index if self._is_scan() else 0,
-            'scan_frames':[dict(quad=(item.corners/[w,h]).tolist(),
+            'scan_frames':[dict(quad=(item.corners/[w,h]).tolist(),turns=self.result_turns.get(i,0),
                                 curves=None if item.curves is None else (item.curves/[w,h]).tolist())
-                           for item in self._scan_frames()],
+                           for i,item in enumerate(self._scan_frames())],
             'curves_normalized':(self.curves.astype(np.float64)/[w,h]).tolist() if self.curves is not None else None,
             'custom_w':self.custom_w.get(),'custom_h':self.custom_h.get(),
             'gray':self.gray_var.get(),'contrast':self.contrast_var.get(),
@@ -1217,7 +1210,11 @@ class PhotoRectApp:
         def install(data,original,result):
             src,small,(q,curves,mask,frames,index)=result
             self._install_source(original,src,small)
-            self.rotate_count=int(data.get('rotate',0))%4
+            # v2 projects from earlier versions store frames relative to a
+            # previously rotated source. New rotations affect the result only.
+            self.legacy_rotation=int(data.get('rotate',0))%4
+            self.result_turns={i:int(frame.get('turns',0))%4 for i,frame in enumerate(data.get('scan_frames',[]))}
+            if not frames:self.result_turns[-1]=int(data.get('result_turns',0))%4
             self.quad=q;self.curves=curves
             self.border_candidates=frames;self.candidate_index=index
             self.manual_active=False;self.manual_points=[]
@@ -1263,6 +1260,7 @@ class PhotoRectApp:
         try:
             mode,ext=self._format()
             plan=self._plan(export=True)
+            turns=self.rotate_count
             number=f'_{self.candidate_index+1:02d}' if self._is_scan() else ''
             name=Path(self.source_path).stem+number+('_архивный' if archive else '_восстановлено')
             if mode=='lossless':name+='_lossless'
@@ -1277,6 +1275,7 @@ class PhotoRectApp:
             return
         def work(report):
             image=plan.geometry(report) if archive else plan.repaired(report)
+            image=rotate_result(image,turns)
             report('Запись • '+FORMATS[mode][0]+'…')
             export_image(path,image,mode)
             return image.shape[:2]
@@ -1299,18 +1298,18 @@ class PhotoRectApp:
         h,w=src.shape[:2]
         ph,pw=self.src_work.shape[:2]
         factor=np.float32([(w-1)/(pw-1),(h-1)/(ph-1)])
-        frames=[(item.corners*factor,None if item.curves is None else item.curves*factor)
-                for item in self._scan_frames()]
+        frames=[(item.corners*factor,None if item.curves is None else item.curves*factor,self.result_turns.get(i,0))
+                for i,item in enumerate(self._scan_frames())]
         stem=Path(self.source_path).stem
         def work(report):
-            for i,(q,curves) in enumerate(frames,1):
+            for i,(q,curves,turns) in enumerate(frames,1):
                 report(f'Выравнивание и запись фото {i} из {n}…')
                 path=Path(folder)/f'{stem}_{i:02d}{ext}'
                 suffix=1
                 while path.exists():
                     suffix+=1
                     path=Path(folder)/f'{stem}_{i:02d}_{suffix}{ext}'
-                export_image(path,rectify(src,q,curves=curves),mode)
+                export_image(path,rotate_result(rectify(src,q,curves=curves),turns),mode)
         def finish(_):
             self.status_var.set(f'Сохранено {n} фото без ретуши • {folder}')
         self._run('Экспорт скана',work,finish)

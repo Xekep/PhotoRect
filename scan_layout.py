@@ -152,6 +152,7 @@ def prints(gray,rgb=None):
         parts.extend(split)
     if len(parts)>=2:
         _remaining(gray,parts,rgb)
+        parts=_recover_layout(gray,rgb,parts)
     return parts
 
 
@@ -200,3 +201,113 @@ def _remaining(gray,parts,rgb):
             x,y,bw,bh=cv2.boundingRect(c)
             if np.mean(gray[y:y+bh,x:x+bw]<200)<.13:continue
             parts.append(q)
+
+
+def _covered(gray, parts):
+    mask = np.zeros_like(gray)
+    for q in parts:
+        cv2.fillConvexPoly(mask,np.int32(q),1)
+    return mask
+
+
+def _recovery_boxes(gray, low, unit):
+    # Opening before any closing removes thin shadows connecting nearby prints.
+    # Pale clothes can leave holes, so trust four strong outer edges even when
+    # the connected dark region alone has a low fill ratio.
+    area = gray.size
+    kernel = np.ones((2*unit+1,)*2,np.uint8)
+    for channel,threshold in ((gray,183),(low,212)):
+        mask = cv2.morphologyEx(np.uint8(channel<threshold),cv2.MORPH_OPEN,kernel)
+        for contour in cv2.findContours(mask,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)[0]:
+            mass = cv2.contourArea(contour)
+            if mass<.012*area:continue
+            q = _ordered_box(contour)
+            box = cv2.contourArea(q)
+            sides = np.linalg.norm(q[1:3]-q[:2],axis=1)
+            if not .016*area<box<.54*area or sides.max()>2.3*sides.min():continue
+            fill = mass/box
+            if fill<.42:continue
+            _,edges = _support(gray,q)
+            if edges.min()>.62 or (fill>.91 and (edges>.55).sum()>=3):
+                yield q,True
+            elif fill>.93:
+                yield q,False
+
+
+def _recover_layout(gray,rgb,parts):
+    # Most sheets are already accounted for. Only revisit substantial missed
+    # regions, not dust, narrow paper borders, or a sliver beside a tilted side.
+    low = gray if rgb is None else np.min(rgb,axis=2)
+    occupied = _covered(gray,parts)
+    unit = max(2,round(min(gray.shape)*.0065))
+    dark = np.uint8(low<186)
+    missed = cv2.erode(dark*(1-occupied),np.ones((6*unit+1,)*2,np.uint8))
+    if np.count_nonzero(missed)<.001*gray.size:
+        return parts
+    boxes = list(_recovery_boxes(gray,low,unit))
+    result = list(parts)
+    changed = False
+    for q,strong in boxes:
+        if not strong:continue
+        region = _covered(gray,[q])
+        if np.count_nonzero(region & missed)<.001*gray.size:continue
+        area = cv2.contourArea(q)
+        # Remove a fragment of this photo or a larger group reaching into it.
+        # Re-segment the remainder after isolating individual dense prints.
+        result = [p for p in result if cv2.intersectConvexConvex(p,q)[0]
+                  <.06*min(area,cv2.contourArea(p))]
+        result.append(q)
+        missed[region!=0] = 0
+        changed = True
+    if not changed:return parts
+
+    for q,strong in boxes:
+        area = cv2.contourArea(q)
+        hits = [(i,cv2.intersectConvexConvex(p,q)[0]/area)
+                for i,p in enumerate(result)]
+        index,overlap = max(hits,key=lambda pair:pair[1])
+        if overlap<.06 and strong:
+            result.append(q)
+        elif overlap>.95:
+            # A split made across a tilted pair can inherit the bounding box
+            # of the entire group. Recover its own outline where supported.
+            current = result[index]
+            ratio = area/cv2.contourArea(current)
+            limits = np.float32(gray.shape[::-1])-1
+            clipped = np.min(np.minimum(current,limits-current))<=1
+            if .85<ratio<.98 and not strong and clipped:
+                result[index]=q
+    _remaining(gray,result,rgb)
+    if len(result)<len(parts):return parts
+    new = _covered(gray,result)
+    lost = np.count_nonzero(dark & occupied & (1-new))
+    gained = np.count_nonzero(dark & new & (1-occupied))
+    if gained<=2*lost:return parts
+    return result
+
+
+def separate_small_prints(quads):
+    # A small print alongside a larger one can bias the latter's fitted line
+    # toward its dark edge. Trim only a thin shared strip on the larger print.
+    for small in quads:
+        area = cv2.contourArea(small)
+        for large in quads:
+            if area>=.45*cv2.contourArea(large):continue
+            overlap,_ = cv2.intersectConvexConvex(small,large)
+            if not 0<overlap<.025*area:continue
+            for i in range(4):
+                j = (i+1)%4
+                v = large[j]-large[i]
+                normal = np.float32([-v[1],v[0]])/np.linalg.norm(v)
+                depth = np.max((small-large[i])@normal)
+                if not 0<depth<.06*np.sqrt(area):continue
+                # Stay on the two adjacent segments, including at the scan limits.
+                trial = large.copy()
+                for a,b in ((i,i-1),(j,(j+1)%4)):
+                    edge = large[b]-large[a]
+                    span = edge@normal
+                    if span>depth+1:
+                        trial[a] += edge*((depth+1)/span)
+                if cv2.isContourConvex(trial) and cv2.intersectConvexConvex(small,trial)[0]==0:
+                    large[:]=trial
+                    break
