@@ -1,0 +1,30 @@
+# Local environments and build output
+.venv/
+.venv-*/
+.retouch/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+build/
+dist/
+*.spec
+*.exe
+*.zip
+*.log
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
+
+# Scans, diagnostics and user projects
+photorect_diagnostics/
+*.photorect.json
+*.png
+*.jpg
+*.jpeg
+*.tif
+*.tiff
+*.bmp
+*.webp
+!docs/images/preview_*.png

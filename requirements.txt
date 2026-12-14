@@ -1,0 +1,5 @@
+opencv-python>=4.8,<5
+numpy>=1.24,<3
+Pillow>=10,<13
+tkinterdnd2>=0.4,<1
+imagecodecs>=2024.6.1
