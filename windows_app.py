@@ -5,7 +5,7 @@ import traceback
 from pathlib import Path
 
 
-def check_bundle():
+def check_bundle(check_ai=False):
     import numpy as np
     from tkinterdnd2 import TkinterDnD
     from photo_cleaner import PhotoRectApp
@@ -41,6 +41,23 @@ def check_bundle():
             mask = np.zeros(image.shape[:2], np.uint8)
             mask[100:150, 81] = 255
             image[mask > 0] = 255
+            if check_ai:
+                from restoration import remove, propose, denoise
+                sample=image[75:175,45:165].copy()
+                selected=mask[75:175,45:165]
+                output=remove(sample,selected,lambda _:None)
+                assert np.array_equal(output[selected==0],sample[selected==0])
+                assert output[45,36,0]<160
+                found,_=propose(sample,50,True,True,True,True,lambda _:None)
+                assert found.shape==sample.shape[:2]
+                assert denoise(sample,30,lambda _:None).shape==sample.shape
+                import ai_pack
+                if all(ai_pack.extra_ready(name) for name in ai_pack.EXTRA_MODELS):
+                    run=lambda name,pixels:ai_pack.infer(name,pixels,lambda _:None)
+                    assert run('ddcolor',sample[:,:,0]).shape==sample.shape
+                    assert run('realesrgan',sample).shape==(200,240,3)
+                    faces=np.full((1,512,512,3),145,np.uint8)
+                    assert run('gfpgan',faces).shape==faces.shape
             for method in ('telea', 'ns', 'biharmonic'):
                 fixed = inpaint_image(image, mask, method=method)
                 assert fixed[120, 81, 0] < 90, method
@@ -49,9 +66,9 @@ def check_bundle():
 
 
 if __name__ == '__main__':
-    if sys.argv[1:] == ['--self-test']:
+    if sys.argv[1:] in (['--self-test'],['--self-test-ai']):
         try:
-            check_bundle()
+            check_bundle(sys.argv[1]=='--self-test-ai')
         except Exception:
             Path('photorect-self-test.log').write_text(traceback.format_exc(), encoding='utf-8')
             sys.exit(1)

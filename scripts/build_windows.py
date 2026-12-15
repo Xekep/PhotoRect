@@ -72,6 +72,8 @@ def main():
              '--version-file', str(windows_version()), '--icon', str(ROOT/'PhotoRect.ico'),
              '--add-data', f'{ROOT / "PhotoRect.ico"};.',
              '--add-data', f'{collect_licenses()};licenses',
+             '--add-data', f'{ROOT / "ai_worker.py"};.',
+             '--add-data', f'{ROOT / "ai_wheels.json"};.',
              '--collect-data', '_skimage2', '--collect-data', 'skimage',
              '--copy-metadata', 'scikit-image',
              '--exclude-module', 'pytest', '--exclude-module', 'IPython']

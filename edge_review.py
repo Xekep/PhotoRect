@@ -53,8 +53,8 @@ class SideEditor:
         app.two_button.pack_forget()
         for b in (app.side_mode,app.side_cancel,app.side_ok):
             b.pack(side='left',fill='x',expand=True,padx=1)
-        app.side_mode.configure(text='К ГРАНЯМ' if self.mode=='points' else 'ПО ТОЧКАМ')
-        app.side_ok.configure(text='ГОТОВО' if self.mode=='adjust' else 'ВЗЯТЬ ПАРУ')
+        app.side_mode.configure(text='К граням' if self.mode=='points' else 'По точкам')
+        app.side_ok.configure(text='Готово' if self.mode=='adjust' else 'Взять пару')
         app.side_ok.state(['!disabled' if len(self.selected)==2 else 'disabled'])
 
     def leave(self):

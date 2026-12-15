@@ -1,6 +1,6 @@
 # Разработка и выпуск PhotoRect
 
-[Главная](../README.md) · [Руководство пользователя](guide.md) · [Workflow Windows](../.github/workflows/windows.yml)
+[Главная](../README.md) · [Руководство пользователя](guide.md) · [Workflow для трёх систем](../.github/workflows/windows.yml)
 
 ## Окружение
 
@@ -19,6 +19,18 @@ py -3.15 -m venv .venv
 - `requirements-build.txt` фиксирует версии для тестирования и сборки EXE, включая PyInstaller и scikit-image. В этом наборе для Python 3.15 используется предварительная версия scikit-image 0.27.0rc1. При обновлении проверьте загрузку модулей ретуши внутри EXE.
 - `install_retouch_windows.bat` нужен только для установки дополнительной ретуши при базовом запуске из исходников. Данные локальной установки лежат в `.retouch` и не попадают в Git.
 
+## Сборка Linux и macOS
+
+Запустите [установку из исходников](../README.md#linux-и-macos) на целевой системе. Системный Tk должен открывать окна. Для Linux без дисплея используйте `xvfb-run -a` перед командами GUI и сборки.
+
+```sh
+.venv/bin/python -m pytest -q tests
+.venv/bin/python tests/smoke_gui.py
+.venv/bin/python scripts/build_posix.py
+```
+
+Скрипт упакует каталог Linux или приложение macOS в tar.gz, сохранив права запуска и символьные ссылки. Проверка приложения выполняется перед архивированием. Для проверки загрузки CPU-окружения без весов выполните `.venv/bin/python tests/smoke_runtime.py`. На Mac привязаны также Cmd+O, Cmd+S и Cmd+Z.
+
 ## Устройство проекта
 
 | Файлы | Назначение |
@@ -29,6 +41,9 @@ py -3.15 -m venv .venv
 | `scan_boundary.py`, `scan_layout.py`, `scan_edges.py` | Поиск нескольких отпечатков, их нумерация и уточнение отдельной рамки |
 | `edge_review.py`, `two_sides.py`, `angle_hint.py` | Перемещение закреплённых и свободных сторон, геометрические ограничения и подсказки |
 | `photo_core.py`, `retouch.py` | Декодирование, преобразование, исправление повреждений, экспорт и проекты |
+| `ai_pack.py`, `ai_wheels.json` | Загрузка и проверка пакета ИИ, запуск отдельного процесса |
+| `ai_worker.py` | Вычисления PyTorch на GPU или CPU и обработка фрагментами |
+| `restoration.py` | Поиск пыли, защита лиц, перенос текстуры и обработка маски |
 | `windows_app.py`, `scripts/build_windows.py`, `version.py` | Оконная точка входа, самопроверка EXE, упаковка и версия |
 
 Границы на холсте хранятся в координатах рабочей копии. Для экспорта и измерения углов точки пересчитываются в исходные координаты по каждой оси отдельно. При изменении геометрии нужно сбрасывать зависящие от неё кеши, маску и выравнивание второго кадра. Не обращайтесь к Tk из фонового потока. Результаты передаются через очередь в главный цикл.
@@ -61,9 +76,26 @@ Get-FileHash -Algorithm SHA256 -LiteralPath .\dist\PhotoRect.exe
 
 При ошибке появится трассировка в терминале сборки. При прямом запуске `PhotoRect.exe --self-test` код завершения 0 означает успех, а при исключении приложение пытается записать файл `photorect-self-test.log` в текущий каталог. Самопроверка использует временные файлы и не обращается к пользовательским снимкам.
 
+## Локальный модуль ИИ
+
+В EXE входят код обработки и список зависимостей. Пакет устанавливается отдельно в выбранную пользователем папку. В Windows используется Embedded Python 3.12.10 x64 и PyTorch 2.7.1 с CPU или CUDA 11.8. Linux и macOS получают CPython 3.12.11 из [python-build-standalone](https://github.com/astral-sh/python-build-standalone) и пакет PyTorch CPU. При изменении версии среды обновите `RUNTIME`, адреса и SHA-256 в `ai_pack.py` и `ai_wheels.json`. Веса загружаются из внешних источников. Перед распространением сверяйте условия каждого проекта и конкретных весов.
+
+| Компонент | Источник |
+| --- | --- |
+| Заполнение выбранной области | [LaMa](https://github.com/advimman/lama), [TorchScript от Sanster](https://github.com/Sanster/models/releases/tag/add_big_lama) |
+| Шумоподавление | [SCUNet](https://github.com/cszn/SCUNet), [scunet_color_real_psnr](https://github.com/cszn/KAIR/releases/tag/v1.0) |
+| Поиск царапин | [Microsoft Bringing Old Photos Back to Life](https://github.com/microsoft/Bringing-Old-Photos-Back-to-Life), `checkpoints/detection/FT_Epoch_latest.pt` из архива global_checkpoints |
+| Поиск лиц | [OpenCV Zoo YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet) |
+
+Для дополнительных эффектов `ai_pack.install_extra` загружает общие зависимости в `extras-1` и только необходимые веса. В `ai_worker.py` загружаются [Spandrel](https://github.com/chaiNNer-org/spandrel), [GFPGAN v1.4](https://github.com/TencentARC/GFPGAN), [DDColor](https://github.com/piddnad/DDColor) и [Real-ESRGAN x2plus](https://github.com/xinntao/Real-ESRGAN). Перед распаковкой архивов и запуском моделей сверяется SHA-256. При наличии всех трёх дополнений `--self-test-ai` проверяет и их.
+
+При подборе моделей и защите лиц использован опыт [filmscan-restore](https://github.com/ndm234234/filmscan-restore). PhotoRect реализует вычисления по весам SCUNet и детектора Microsoft. Обработка идёт фрагментами с перекрытием. PyInstaller включает `ai_worker.py` как файл данных. Его запускает отдельная среда. Обмен идёт через временные массивы NumPy без pickle и сообщения о ходе работы.
+
+Обычная сборка и GitHub Actions проверяют базовые функции без загрузки моделей. После установки пакета запустите `.\.venv\Scripts\python.exe tests\smoke_ai.py` и `.\dist\PhotoRect.exe --self-test-ai`. Тесты используют синтетические изображения. Проверка приложения охватывает LaMa, поиск дефектов и SCUNet. Тест интерфейса дополнительно проверяет шторку, маску, прерывание и экспорт.
+
 ## GitHub Actions
 
-[Windows](../.github/workflows/windows.yml) запускается для запросов на слияние в `main`, при отправке изменений в `main`, при отправке тегов `v*` и вручную через **Run workflow**. На Windows выполняются установка зависимостей, тесты и сборка. Артефакт `PhotoRect-Windows-x64` хранится 14 дней.
+[PhotoRect Desktop](../.github/workflows/windows.yml) запускается для запросов на слияние в `main`, при отправке изменений в `main`, при отправке тегов `v*` и вручную через **Run workflow**. Установка зависимостей, тесты и сборка выполняются в Windows, Ubuntu и macOS. Артефакт `PhotoRect-Windows-x64` хранится 14 дней.
 
 Для выпуска проверьте `VERSION` в `version.py`, обновите [историю изменений](../CHANGELOG.md), отправьте проверенный коммит и создайте тег с префиксом `v`. Имя тега должно точно совпасть с версией программы с этим префиксом.
 
@@ -73,4 +105,4 @@ git tag -a "v$version" -m "PhotoRect $version"
 git push origin "v$version"
 ```
 
-Только отправка подходящего тега запускает отдельное задание с правом записи. Оно проверяет SHA-256 артефакта и создаёт [черновик GitHub Release](https://cli.github.com/manual/gh_release_create). Перед публикацией проверьте оба вложения и текст релиза. Ручной запуск workflow создаёт только артефакт.
+Только отправка подходящего тега запускает отдельное задание с правом записи. Оно проверяет SHA-256 артефакта и создаёт [черновик GitHub Release](https://cli.github.com/manual/gh_release_create). Перед публикацией проверьте вложения и текст релиза. Ручной запуск workflow дополнительно проверяет установку CPU-окружения в Linux и macOS и сохраняет артефакты без выпуска релиза.

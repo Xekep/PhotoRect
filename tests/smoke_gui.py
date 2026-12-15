@@ -44,10 +44,47 @@ with tempfile.TemporaryDirectory() as tmp:
     root=tk.Tk();app=PhotoRectApp(root)
     root.geometry('1000x690')
     root.update_idletasks();root.update()
+    assert app.undo_button.instate(['disabled']) and app.export_button.instate(['disabled'])
     app.load_photo(str(path))
     wait()
     root.update_idletasks();root.update()
     assert app.border_candidates
+    assert app.export_button.instate(['!disabled']) and app.undo_button.instate(['disabled'])
+    normal_width=app.right_canvas.winfo_width()
+    for tab in app.tabs.values():
+        tab.invoke()
+        root.update()
+        assert tab.instate(['selected'])
+    app.tabs['Ретушь'].invoke()
+    root.update()
+    for name,button in app.tool_buttons.items():
+        button.invoke()
+        assert button.instate(['selected']) and app.tool_var.get()==name
+        assert app.show_mask_var.get()
+    app.tool_buttons['Кисть'].invoke()
+    app.expand_button.invoke()
+    root.update()
+    assert app.expanded and not app.left_canvas.winfo_ismapped()
+    assert app.right_canvas.winfo_width()>normal_width*1.9
+    app.view_buttons['compare'].invoke()
+    wait()
+    app.expand_button.invoke()
+    app.tabs['Обработка'].invoke()
+    root.update()
+    assert app.compare and app.left_canvas.winfo_ismapped()
+    assert app.right_canvas.winfo_width()==normal_width
+    app.view_buttons['mask'].invoke()
+    app._draw_both()
+    # A drag is a single history entry, even if the preview refreshed mid-drag.
+    brightness=app.sliders[1]
+    brightness.event_generate('<ButtonPress-1>',x=brightness.winfo_width()//2,y=5)
+    brightness.set(8)
+    brightness.set(15)
+    brightness.event_generate('<ButtonRelease-1>',x=brightness.winfo_width()//2,y=5)
+    root.update()
+    assert len(app.undo_stack)==1 and app.undo_button.instate(['!disabled'])
+    app.undo_button.invoke()
+    assert app.brightness_var.get()==0 and app.undo_button.instate(['disabled'])
     assert not app.welcome.winfo_ismapped()
     before=app.quad.copy()
     for palette in (studio_ui.DARK,studio_ui.LIGHT):
@@ -169,11 +206,19 @@ with tempfile.TemporaryDirectory() as tmp:
     sheet=np.full((920,1240,3),245,np.uint8)
     sheet[50:840,35:590]=80
     sheet[60:850,630:1190]=120
+    sheet[400:403,820:823]=255  # real dust candidate on the second print
     photo_core.save_lossless(path,sheet)
     app.load_photo(str(path))
     assert app.worker_busy
     wait()
     assert len(app.border_candidates)==2
+    # The offline smoke test uses classical detection even if AI is installed.
+    app.ai_lines_var.set(False)
+    app.protect_var.set('Выкл.')
+    app.method_var.set('Telea')
+    app.find_defects.invoke()
+    wait()
+    assert not app.auto_mask_enabled and app.apply_defects.instate(['disabled'])
     # Selecting a local edge never cycles to another numbered photo.
     assert app.edge_button.winfo_ismapped() and app.two_button.winfo_ismapped()
     unchanged=app.border_candidates[1].corners.copy()
@@ -199,6 +244,7 @@ with tempfile.TemporaryDirectory() as tmp:
     app.two_button.invoke()
     wait()
     assert app.side_editor.auto
+    assert app.expand_button.instate(['disabled'])
     app.side_ok.invoke()
     wait()
     assert app.side_editor.mode=='adjust'
@@ -295,7 +341,41 @@ with tempfile.TemporaryDirectory() as tmp:
         np.testing.assert_array_equal(photo_core.load_rgb(saved[i]),expected)
     app.auto_scratch()
     wait()
-    assert app.auto_mask_enabled
+    assert app.auto_mask_enabled and app.auto_mask_full.any()
+    assert app.apply_defects.instate(['!disabled'])
+    assert 'только в предпросмотре' in app.defect_note.cget('text')
+    before_apply_height=app.right_canvas.winfo_height()
+    app.view_repair('after')
+    wait()
+    assert app._plan(export=True).mask is None
+    app.apply_defects.invoke()
+    wait()
+    assert app.apply_defects.instate(['disabled'])
+    assert app._plan(export=True).mask is app.auto_mask_full
+    assert app.show_repair_var.get() and not app.show_mask_var.get()
+    assert 'войдёт в экспорт' in app.defect_note.cget('text')
+    assert app.right_canvas.winfo_height()==before_apply_height
+    assert np.any(app.full_repaired!=app.full_base)
+    applied=app.full_repaired.copy()
+    export=Path(tmp)/'cleaned.png'
+    app.format_var.set(photo_core.FORMATS['png'][0])
+    app.save_image()
+    wait()
+    np.testing.assert_array_equal(photo_core.load_rgb(export),applied)
+    photo_core.save_project(project_path,app._project_data(project_path))
+    app.undo()
+    wait()
+    assert app._plan(export=True).mask is None and app.apply_defects.instate(['!disabled'])
+    app.load_project_file(str(project_path))
+    wait()
+    assert app._plan(export=True).mask is not None and app.apply_defects.instate(['disabled'])
+    app.brightness_var.set(5)
+    app._tone_changed()
+    wait()
+    assert app._plan(export=True).mask is app.auto_mask_full and app.auto_mask_full is not None
+    app.brightness_var.set(0)
+    app._tone_changed()
+    wait()
     original_mask=app.auto_mask_full
     original_frames=[f.corners.copy() for f in app._scan_frames()]
     app.rotate(1)
@@ -306,7 +386,11 @@ with tempfile.TemporaryDirectory() as tmp:
     app.undo()
     wait()
     assert app.rotate_count==0
-    print('GUI scan OK')
+    app.reset_defects.invoke()
+    wait()
+    assert not app.auto_mask_enabled and app._plan(export=True).mask is None
+    assert app.reset_defects.instate(['disabled'])
+    print('GUI scan + cleanup approval OK')
     # Two visible adjacent sides, two sides beyond the scan. The blue disk
     # must stay round in the exported TIFF even with a prior 1:1 selection.
     image=np.full((930,1390,3),230,np.uint8)

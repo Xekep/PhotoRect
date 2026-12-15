@@ -10,8 +10,10 @@ if EXTRA.is_dir() and str(EXTRA) not in sys.path:
     # Prefer PhotoRect's existing NumPy / Pillow over copies from the optional install.
     sys.path.append(str(EXTRA))
 
-METHODS = {'Telea':'telea', 'Navier–Stokes':'ns', 'Бигармоника':'biharmonic'}
-INSTALL_NOTE = 'Для этого метода запустите install_retouch_windows.bat в папке PhotoRect и перезапустите программу.'
+METHODS = {'Telea':'telea', 'Navier–Stokes':'ns', 'Бигармоника':'biharmonic','LaMa • ИИ':'lama'}
+INSTALL_NOTE = ('Запусти install_retouch_windows.bat в папке PhotoRect и перезапусти программу.'
+                if sys.platform=='win32' else
+                'Установи scikit-image в окружение PhotoRect и перезапусти программу.')
 
 
 def available():

@@ -70,6 +70,9 @@ class RenderPlan:
     rect: np.ndarray | None = None
     base: np.ndarray | None = None
 
+    noise: int = 0
+    filtered: np.ndarray | None = None
+
     def geometry(self, report):
         if self.rect is None:
             report('Выравнивание в полном разрешении…')
@@ -82,7 +85,7 @@ class RenderPlan:
             if self.glare is not None:
                 report('Обработка бликов…')
                 image=composite_glare(image,*self.glare)
-            if self.tone!=(False,1.,0,0.):
+            if self.tone not in ((False,1.,0,0.),(False,1.,0,0.,0.)):
                 report('Коррекция света и цвета…')
                 image=adjust_photo(image,*self.tone)
             self.base=image
@@ -90,7 +93,12 @@ class RenderPlan:
 
     def repaired(self,report):
         image=self.adjusted(report)
+        if self.noise:
+            if self.filtered is None:
+                from restoration import denoise
+                self.filtered=denoise(image,self.noise,report)
+            image=self.filtered
         if not self.strokes and self.mask is None:
             return image
         report('Ретушь в полном разрешении…')
-        return apply_repairs(image,self.strokes,self.mask,self.method,self.radius)[0]
+        return apply_repairs(image,self.strokes,self.mask,self.method,self.radius,report)[0]

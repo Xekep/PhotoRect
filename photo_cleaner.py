@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import copy
+import shutil
+import sys
+import app_paths
 from dataclasses import replace
 import base64
 import os
@@ -25,13 +28,15 @@ except ImportError:
 from photo_core import (
     adjust_photo, apply_repairs, photo_quad_candidates, order_quad, display_rgb,
     draw_strokes, draw_strokes_crop, find_glare_replacements, fit_image, is_valid_quad,
-    load_project, load_rgb, rectify, save_project, suggest_scratch_mask,
+    load_project, load_rgb, rectify, save_project,
     straight_curves, is_valid_curves,
 )
 
 from version import VERSION
 import studio_ui
 import retouch
+import ai_pack
+import restoration
 from studio_ui import RED, ACCENT
 from photo_jobs import RenderPlan, read_source
 from border_detector import QuadProposal
@@ -108,8 +113,25 @@ class PhotoRectApp:
         self.contrast_var = tk.IntVar(value=100)
         self.brightness_var = tk.IntVar(value=0)
         self.illumination_var = tk.IntVar(value=0)
+        self.fade_var = tk.IntVar(value=0)
+        self.face_strength = tk.IntVar(value=0)
+        self.colorize_var = tk.BooleanVar(value=False)
+        self.upscale_var = tk.BooleanVar(value=False)
         self.zoom_var = tk.StringVar(value='Вписать')
-        self.tool_var = tk.StringVar(value='Трещины')
+        self.tool_var = tk.StringVar(value='Кисть')
+        self.feather_var = tk.IntVar(value=35)
+        self.lines_var = tk.BooleanVar(value=True)
+        self.dust_var = tk.BooleanVar(value=True)
+        self.ai_lines_var = tk.BooleanVar(value=ai_pack.ready())
+        self.protect_var = tk.StringVar(value='Глаза и рот' if ai_pack.ready() else 'Выкл.')
+        self.noise_var = tk.IntVar(value=35)
+        self.noise_level = 0
+        self.filtered = None
+        self.expanded = False
+        self.compare = False
+        self.divider = .5
+        self.sliding = False
+        self.cancel_job = threading.Event()
         self.brush_size = tk.IntVar(value=8)
         self.sensitivity_var = tk.IntVar(value=50)
         self.method_var = tk.StringVar(value='Telea')
@@ -121,12 +143,20 @@ class PhotoRectApp:
         self.status_var = tk.StringVar(value='Открыть фото   Ctrl+O       Экспорт   Ctrl+S       Отменить   Ctrl+Z')
 
         self._build()
+        self.noise_var.trace_add('write',lambda *_:self._sync_noise_ui())
+        self._sync_repair_ui()
         self.format_var.trace_add("write",self._format_hint)
         self._enable_drop()
+        root.bind('<F6>',lambda e:self.toggle_result())
         root.bind('<Control-o>',lambda e:self.open_dialog())
         root.bind('<Control-s>',lambda e:self.save_image())
         root.bind('<Control-Shift-S>',lambda e:self.save_project_dialog())
         root.bind('<Control-z>',lambda e:self.undo())
+        if sys.platform=='darwin':
+            root.bind('<Command-o>',lambda e:self.open_dialog())
+            root.bind('<Command-s>',lambda e:self.save_image())
+            root.bind('<Command-Shift-S>',lambda e:self.save_project_dialog())
+            root.bind('<Command-z>',lambda e:self.undo())
         root.bind('<Escape>',lambda e:self.side_action('cancel'))
         root.bind('<Return>',lambda e:self.side_action('accept'))
         root.after(150,self._draw_both)
@@ -139,19 +169,24 @@ class PhotoRectApp:
         self.left_canvas.bind('<B1-Motion>',self._corner_drag)
         self.left_canvas.bind('<ButtonRelease-1>',self._corner_finish)
         self.left_canvas.bind('<Motion>',self._left_hover)
-        self.left_canvas.bind('<Button-3>',lambda e:self.side_action('back'))
+        self.left_canvas.bind('<Button-2>' if sys.platform=='darwin' else '<Button-3>',lambda e:self.side_action('back'))
         self.left_canvas.bind('<Leave>',lambda e:self.left_canvas.delete('loupe'))
+        self.right_canvas.bind('<Motion>',self._brush_cursor)
+        self.right_canvas.bind('<Leave>',lambda e:self.right_canvas.delete('brush'))
+        self.right_canvas.bind('<Option-ButtonPress-1>' if sys.platform=='darwin' else '<Alt-ButtonPress-1>',self._set_source)
         self.right_canvas.bind('<ButtonPress-1>',self._paint_start)
         self.right_canvas.bind('<B1-Motion>',self._paint_move)
         self.right_canvas.bind('<ButtonRelease-1>',self._paint_finish)
-        self.right_canvas.bind('<ButtonPress-3>',self._paint_start)
-        self.right_canvas.bind('<B3-Motion>',self._paint_move)
-        self.right_canvas.bind('<ButtonRelease-3>',self._paint_finish)
-        self.right_canvas.bind('<ButtonPress-2>',self._pan_begin)
-        self.right_canvas.bind('<B2-Motion>',self._pan_drag)
+        right,middle=(2,3) if sys.platform=='darwin' else (3,2)
+        self.right_canvas.bind(f'<ButtonPress-{right}>',self._paint_start)
+        self.right_canvas.bind(f'<B{right}-Motion>',self._paint_move)
+        self.right_canvas.bind(f'<ButtonRelease-{right}>',self._paint_finish)
+        self.right_canvas.bind(f'<ButtonPress-{middle}>',self._pan_begin)
+        self.right_canvas.bind(f'<B{middle}-Motion>',self._pan_drag)
         self.right_canvas.bind('<MouseWheel>',self._wheel_zoom)
-        self.right_canvas.bind('<Button-4>',lambda e:self._wheel_zoom(e,1))
-        self.right_canvas.bind('<Button-5>',lambda e:self._wheel_zoom(e,-1))
+        if sys.platform!='darwin':
+            self.right_canvas.bind('<Button-4>',lambda e:self._wheel_zoom(e,1))
+            self.right_canvas.bind('<Button-5>',lambda e:self._wheel_zoom(e,-1))
 
         self.root.protocol('WM_DELETE_WINDOW',self._close)
 
@@ -161,10 +196,12 @@ class PhotoRectApp:
             return
         self.root.destroy()
 
-    def _run(self, title, work, finish):
+    def _run(self, title, work, finish, cancellable=False):
         """Serialize jobs. Only the UI poller touches Tk or commits results."""
         if self.worker_busy:return
         self.worker_busy=True
+        self.cancel_job.clear()
+        if cancellable:self.stop_button.pack(side='right',padx=6)
         started=time.monotonic()
         messages=queue.SimpleQueue()
         self.status_label.configure(foreground=self.palette.blue)
@@ -177,7 +214,12 @@ class PhotoRectApp:
 
         def worker():
             try:
-                result=work(lambda text:messages.put(('stage',text)))
+                def report(text):
+                    if self.cancel_job.is_set():raise ai_pack.Cancelled()
+                    messages.put(('stage',text))
+                result=work(report)
+            except ai_pack.Cancelled:
+                messages.put(('cancel',None))
             except Exception as exc:
                 messages.put(('error',str(exc) or type(exc).__name__))
             else:
@@ -191,6 +233,7 @@ class PhotoRectApp:
                     self.status_var.set(value)
                     continue
                 self.worker_busy=False
+                self.stop_button.pack_forget()
                 self.progress.stop()
                 self.progress.pack_forget()
                 self.elapsed.pack_forget()
@@ -198,7 +241,16 @@ class PhotoRectApp:
                 self.status_label.configure(foreground=self.palette.muted)
                 self.status_var.set('Готово')
                 try:
-                    if kind=='error':raise ValueError(value)
+                    if kind in ('error','cancel'):
+                        if cancellable:
+                            self.compare=False
+                            self.show_repair_var.set(False)
+                            self.show_mask_var.set(True)
+                            self._draw_right()
+                        if kind=='cancel':
+                            self.status_var.set('Операция отменена.')
+                            return
+                        raise ValueError(value)
                     finish(value)
                 except Exception as exc:
                     self.status_var.set('Операция не завершена.')
@@ -213,11 +265,11 @@ class PhotoRectApp:
         if export and not self.approve_auto_var.get():mask=None
         glare=(self.glare_aligned,self.glare_mask) if self.glare_enabled else None
         tone=(self.gray_var.get(),self.contrast_var.get()/100,self.brightness_var.get(),
-              self.illumination_var.get()/100)
+              self.illumination_var.get()/100,self.fade_var.get()/100)
         return RenderPlan(self.src_full,self._full_quad(),self._full_curves(),self._ratio(),
                           tone,glare,copy.deepcopy(self.strokes),mask,
                           retouch.METHODS[self.method_var.get()],self.radius_var.get(),
-                          self.full_rect,self.full_base)
+                          self.full_rect,self.full_base,self.noise_level,self.filtered)
 
     def _prepare_zoom(self,repaired):
         if self.worker_busy:return
@@ -225,9 +277,11 @@ class PhotoRectApp:
         def finish(result):
             self.full_rect=plan.rect
             self.full_base=plan.base
-            if repaired:self.full_repaired=result
+            if repaired:
+                self.filtered=plan.filtered
+                self.full_repaired=result
             self._draw_right()
-        self._run('Увеличение',plan.repaired if repaired else plan.adjusted,finish)
+        self._run('Реставрация' if repaired else 'Увеличение',plan.repaired if repaired else plan.adjusted,finish,repaired)
 
     def _enable_drop(self):
         if DND_FILES is None or not hasattr(self.root,'drop_target_register'):
@@ -276,13 +330,24 @@ class PhotoRectApp:
         if self.side_editor:self.side_editor.leave()
         self.edge_cycles={}
         self._left_key=None
+        if self.expanded:self.toggle_result()
         self.src_full=src
         self.src_work=small
         self.source_path=str(Path(path).resolve())
         self.result_turns={}
         self.legacy_rotation=0
+        self.noise_level=0
+        self.fade_var.set(0)
+        self.face_strength.set(0)
+        self.colorize_var.set(False)
+        self.upscale_var.set(False)
+        self.noise_var.set(35)
+        self.compare=False
+        self.show_repair_var.set(False)
+        self.show_mask_var.set(True)
         self.strokes=[]
         self.undo_stack=[]
+        self._sync_actions()
         self.scan_strokes={}
         self.project_path=self.clone_anchor=None
         self.active_corner=self.active_curve=None
@@ -326,20 +391,21 @@ class PhotoRectApp:
                     strokes=copy.deepcopy(self.strokes),
                     ratio=self.ratio_var.get(),custom_w=self.custom_w.get(),custom_h=self.custom_h.get(),
                     gray=self.gray_var.get(),contrast=self.contrast_var.get(),brightness=self.brightness_var.get(),
-                    illumination=self.illumination_var.get(),
+                    illumination=self.illumination_var.get(),fade=self.fade_var.get(),
                     auto=self.auto_mask_enabled,approved_auto=self.approve_auto_var.get(),
-                    sensitivity=self.sensitivity_var.get(),
+                    sensitivity=self.sensitivity_var.get(),noise=self.noise_level,
                     method=self.method_var.get(),radius=self.radius_var.get(),
                     turns=self.result_turns.copy(),zoom_center=self.zoom_center[:],
                     clone_anchor=self.clone_anchor,auto_mask=self.auto_mask_full,
                     glare_enabled=self.glare_enabled,glare_aligned=self.glare_aligned,
                     glare_mask=self.glare_mask,glare_second_path=self.glare_second_path)
 
-    def _remember(self,keep_sides=False):
+    def _remember(self,keep_sides=False,snapshot=None):
         if self.side_editor and not keep_sides:self.side_editor.leave()
         if self.src_full is not None:
-            self.undo_stack.append(self._snapshot())
+            self.undo_stack.append(self._snapshot() if snapshot is None else snapshot)
             if len(self.undo_stack)>45:self.undo_stack.pop(0)
+            self._sync_actions()
 
     def undo(self):
         if self.worker_busy:return
@@ -351,7 +417,11 @@ class PhotoRectApp:
         self._restore_state()
 
     def _restore_state(self):
+        if self.preview_job is not None:
+            self.root.after_cancel(self.preview_job)
+            self.preview_job=None
         state=self.undo_stack.pop()
+        self._sync_actions()
         self.edge_cycles=state['cycles']
         self.scan_strokes=state['scan_strokes']
         self.border_candidates=state['candidates']
@@ -362,25 +432,33 @@ class PhotoRectApp:
         self.quad=np.asarray(state['quad'],np.float32)
         self.curves=np.asarray(state['curves'],np.float32) if state.get('curves') is not None else None
         self.strokes=state['strokes']
+        self.noise_level=state['noise']
+        self.noise_var.set(self.noise_level or 35)
         self.ratio_var.set(state['ratio']);self.custom_w.set(state['custom_w']);self.custom_h.set(state['custom_h'])
         self.gray_var.set(state['gray']);self.contrast_var.set(state['contrast'])
         self.brightness_var.set(state['brightness']);self.illumination_var.set(state['illumination'])
+        self.fade_var.set(state['fade'])
         self.sensitivity_var.set(state['sensitivity']);self.method_var.set(state['method'])
         self.radius_var.set(state['radius'])
         self._invalidate_geometry()
         self.auto_mask_full=state.get('auto_mask')
         self.auto_mask_enabled=bool(state['auto'] and self.auto_mask_full is not None)
         self.approve_auto_var.set(bool(state.get('approved_auto',False)))
+        if self.auto_mask_enabled and not self.approve_auto_var.get():
+            self.compare=False
+            self.show_mask_var.set(True)
+            self.show_repair_var.set(False)
         self.glare_enabled=bool(state.get('glare_enabled',False))
         self.glare_var.set(self.glare_enabled)
         self.glare_aligned=state.get('glare_aligned')
         self.glare_mask=state.get('glare_mask')
         self.glare_second_path=state.get('glare_second_path')
-        self.full_base=self.full_repaired=self.preview_repaired=None
+        self.filtered=self.full_base=self.full_repaired=self.preview_repaired=None
         self._recompute_preview()
         self.status_var.set('Последнее изменение отменено.')
 
     def _invalidate_geometry(self):
+        self.filtered=None
         self.glare_var.set(False)
         self.full_rect=self.full_base=self.full_repaired=self.preview_repaired=None
         self.auto_mask_full=None
@@ -390,7 +468,9 @@ class PhotoRectApp:
         self.glare_enabled=False;self.glare_aligned=None;self.glare_mask=None
 
     def _invalidate_tone(self):
-        self.full_base=self.full_repaired=self.preview_repaired=None
+        self.filtered=self.full_base=self.full_repaired=self.preview_repaired=None
+        # Tone adjustments do not move an approved repair.
+        if self.auto_mask_enabled and self.approve_auto_var.get():return
         self.auto_mask_full=None
         self.mask_id=None
         self.auto_mask_enabled=False
@@ -401,7 +481,7 @@ class PhotoRectApp:
         try:
             self.corrected_preview=rectify(self.src_work,self.quad,self._ratio(),width_limit=1600,curves=self.curves)
             self.working_preview=adjust_photo(self.corrected_preview,self.gray_var.get(),
-                self.contrast_var.get()/100,self.brightness_var.get(),self.illumination_var.get()/100)
+                self.contrast_var.get()/100,self.brightness_var.get(),self.illumination_var.get()/100,self.fade_var.get()/100)
             self._draw_both()
         except Exception as exc:
             self.status_var.set(f'Ошибка геометрии или пропорций: {exc}')
@@ -411,6 +491,13 @@ class PhotoRectApp:
         if self.src_full is None:return
         self._remember();self._invalidate_geometry();self._recompute_preview()
         self.status_var.set('Геометрия изменена. Проверь положение ретуши.')
+
+    def toggle_gray(self):
+        if self.src_full is None or self.worker_busy:return
+        previous=self._snapshot()
+        previous['gray']=not self.gray_var.get()
+        self._remember(snapshot=previous)
+        self._tone_changed()
 
     def _tone_slider(self,*args):
         if self.src_full is None or self.worker_busy:return
@@ -427,6 +514,9 @@ class PhotoRectApp:
         self._invalidate_tone();self._recompute_preview()
 
     def _repair_changed(self):
+        if self.method_var.get()=='LaMa • ИИ' and not ai_pack.ready():
+            self.method_var.set('Telea')
+            messagebox.showinfo('LaMa',ai_pack.INSTALL_NOTE,parent=self.root)
         self.full_repaired=self.preview_repaired=None
         if self.method_var.get()=='Бигармоника':
             if not retouch.available():
@@ -434,7 +524,10 @@ class PhotoRectApp:
                 self.method_var.set('Telea')
             else:
                 self.status_var.set('Бигармоника подходит для тонких царапин. Результат зависит от формы маски, радиус не нужен.')
-        self._draw_right()
+        if self.strokes or self.auto_mask_enabled:
+            self.view_repair('after')
+        else:
+            self._draw_right()
 
     def _detect_corners(self,candidates):
         """Find several independent candidate outlines, without altering pixels."""
@@ -491,6 +584,7 @@ class PhotoRectApp:
         self.manual_active=False
         self.manual_points=[]
         self.active_corner=self.active_curve=None
+        if self.expanded:self.toggle_result()
         self.left_canvas.focus_set()
         self.side_editor=SideEditor(self)
         self._draw_left()
@@ -581,6 +675,9 @@ class PhotoRectApp:
         if self._is_scan():
             self.border_candidates=self._scan_frames()
             self.scan_strokes={**self.scan_strokes,self.candidate_index:self.strokes}
+            self.noise_level=0
+            self.compare=False
+            self.show_repair_var.set(False)
             self.strokes=copy.deepcopy(self.scan_strokes.get(index,[]))
             self.clone_anchor=None
             self.zoom_center=[.5,.5]
@@ -632,6 +729,7 @@ class PhotoRectApp:
     def start_manual(self):
         if self.side_editor:self.side_editor.leave()
         if self.src_work is None:return
+        if self.expanded:self.toggle_result()
         self.manual_active=not self.manual_active
         self.manual_points=[]
         self._draw_left()
@@ -654,6 +752,22 @@ class PhotoRectApp:
         label=f'Фото №{self.candidate_index+1}' if self._is_scan() else 'Результат'
         orientation=('без поворота','90° влево','180°','90° вправо')[self.rotate_count]
         self.status_var.set(f'{label} · {orientation}. Оригинал и рамки сохранены.')
+
+    def toggle_result(self):
+        if self.src_full is None or self.worker_busy or self.painting or self.sliding:return
+        if self.side_editor or self.manual_active or self.active_corner is not None or self.active_curve is not None:
+            self.status_var.set('Заверши разметку рамки, чтобы развернуть результат.')
+            return
+        self.expanded=not self.expanded
+        if self.expanded:
+            self.original_pane.grid_remove()
+            self.result_pane.grid_configure(column=0,columnspan=2,padx=0)
+        else:
+            self.original_pane.grid()
+            self.result_pane.grid_configure(column=1,columnspan=1,padx=(7,0))
+        self.expand_button.configure(text='Показать оригинал' if self.expanded else 'Развернуть')
+        self.left_mapping=self.right_mapping=None
+        self._schedule_render()
 
     def _schedule_render(self):
         if self.render_job is not None:self.root.after_cancel(self.render_job)
@@ -689,17 +803,19 @@ class PhotoRectApp:
             self.left_mapping=None
             return
         self.welcome.place_forget()
+        self._sync_actions()
         h,w=self.src_full.shape[:2]
         name=Path(self.source_path).name
         if len(name)>38:name=name[:28]+'…'+name[-8:]
         self.file_var.set(f'{name}    ·    {w} × {h}    ·    {self.src_full.itemsize*8} бит')
         scan=self._is_scan()
         self.batch_button.state(['!disabled' if scan else 'disabled'])
-        self.detect_button.configure(text='НАЙТИ ВСЕ' if scan else 'НАЙТИ КОНТУР')
-        self.next_button.configure(text='СЛЕДУЮЩЕЕ ФОТО' if scan else 'ДРУГОЙ ВАРИАНТ')
+        self.detect_button.configure(text='Найти все' if scan else 'Найти контур')
+        self.next_button.configure(text='Следующее фото' if scan else 'Другой вариант')
         self.count_var.set(f'Фото {self.candidate_index+1} из {len(self.border_candidates)}' if scan else '')
         cycle=self._edge_position()
-        self.edge_button.configure(text='УТОЧНИТЬ ГРАНИЦЫ'+(f'  {cycle[2]+1}/{len(cycle[0])}' if cycle else ''))
+        self.edge_button.configure(text=f'Границы  {cycle[2]+1}/{len(cycle[0])}' if cycle else 'Уточнить границы')
+        if self.expanded:return
         mapping=self._fit_canvas(c,self.src_work,'left')
         if mapping is None:return
         x0,y0,s,*_=mapping
@@ -908,11 +1024,163 @@ class PhotoRectApp:
             self.mask_id=id(self.auto_mask_full)
         return self.mask_preview
 
+    def install_ai(self):
+        if self.worker_busy:return
+        root=ai_pack.directory()
+        if ai_pack.ready():
+            messagebox.showinfo('Модели ИИ',f'Модели установлены.\n{root}',parent=self.root)
+            return
+        if ai_pack.target()=='win32-x86_64':
+            gpu=messagebox.askyesnocancel('Модели ИИ',
+                  'Да — NVIDIA с поддержкой CUDA, нужно 12 ГБ.\n'
+                  'Нет — процессор, нужно 5 ГБ.\n\n'
+                  f'Python, PyTorch и четыре модели будут установлены в\n{root}',
+                  parent=self.root)
+            if gpu is None:return
+        else:
+            gpu=False
+            if not messagebox.askokcancel('Модели ИИ',
+                    f'Установить Python, PyTorch и четыре модели для процессора? '
+                    f'Нужно 5 ГБ свободного места.\n{root}',parent=self.root):return
+        device='cu118' if gpu else 'cpu'
+        try:
+            ai_pack.packages(device)
+            root.parent.mkdir(parents=True,exist_ok=True)
+            if not ai_pack.interpreter(root).exists() and shutil.disk_usage(root.parent).free<(12 if gpu else 5)*1024**3:
+                folder=filedialog.askdirectory(parent=self.root,
+                       title='Недостаточно места. Выбери другой диск или папку')
+                if not folder:return
+                root=Path(folder)/'PhotoRect-AI'
+        except (ValueError,OSError) as exc:
+            messagebox.showerror('Модели ИИ',str(exc),parent=self.root)
+            return
+        def finish(_):
+            self.ai_lines_var.set(True)
+            self.protect_var.set('Глаза и рот')
+            self.ai_label.set('Модели ИИ установлены')
+            self.status_var.set(f'Модели готовы • {root}')
+        self._run('Установка ИИ',lambda report:ai_pack.install(root,device,report),finish,True)
+
+    def _sync_noise_ui(self):
+        current=self.noise_level
+        requested=self.noise_var.get()
+        self.noise_reset.state(['!disabled' if current else 'disabled'])
+        enabled=self.src_full is not None and requested!=current
+        self.noise_apply.state(['!disabled' if enabled else 'disabled'])
+        note=f'Применено {current}%' if current else 'Шумоподавление выключено'
+        if current and requested!=current:
+            note+=f'  •  выбрано {requested}%'
+        self.noise_note.configure(text=note)
+
+    def _sync_actions(self):
+        loaded=self.src_full is not None
+        state=(loaded,bool(self.undo_stack),bool(self.side_editor),self.manual_active,len(self.border_candidates)>1)
+        if getattr(self,'_actions_state',None)==state:return
+        self._actions_state=state
+        for btn in self.photo_buttons:
+            btn.state(['!disabled' if loaded else 'disabled'])
+        self.undo_button.state(['!disabled' if self.undo_stack or self.side_editor else 'disabled'])
+        self.expand_button.state(['!disabled' if loaded and not self.side_editor and not self.manual_active else 'disabled'])
+        self.next_button.state(['!disabled' if len(self.border_candidates)>1 else 'disabled'])
+
+    def _sync_repair_ui(self):
+        # Viewing the mask or the result must not implicitly approve a proposal.
+        found=self.auto_mask_enabled and self.auto_mask_full is not None
+        applied=found and self.approve_auto_var.get()
+        view=('compare' if self.compare else 'after' if self.show_repair_var.get()
+              else 'mask' if self.show_mask_var.get() else 'before')
+        state=(self.src_full is not None,found,applied,view,self.noise_level,bool(self.strokes))
+        if getattr(self,'_repair_ui_state',None)==state:return
+        self._repair_ui_state=state
+        self._sync_actions()
+        self.strokes_button.state(['!disabled' if self.strokes else 'disabled'])
+        self.reset_repairs.state(['!disabled' if self.strokes or found or self.noise_level else 'disabled'])
+        for mode,btn in self.view_buttons.items():
+            btn.configure(style='Small.Solid.TButton' if mode==view else 'Small.Quiet.TButton')
+        self.find_defects.state(['disabled' if self.src_full is None else '!disabled'])
+        self.reset_defects.state(['!disabled' if found else 'disabled'])
+        self.apply_defects.configure(text='Очистка применена' if applied else '2. Применить очистку')
+        self.apply_defects.state(['!disabled' if found and not applied else 'disabled'])
+        if applied:
+            note='Очистка войдёт в экспорт.'
+        elif found:
+            note='Очистка пока только в предпросмотре.'
+        else:
+            note='Сначала найди дефекты на фото.'
+        self.defect_note.configure(text=note)
+        self._sync_noise_ui()
+
+    def apply_auto(self):
+        if (self.worker_busy or not self.auto_mask_enabled or self.auto_mask_full is None
+                or self.approve_auto_var.get()):return
+        plan=self._plan()
+        def finish(result):
+            self._remember()
+            self.approve_auto_var.set(True)
+            self.full_rect,self.full_base=plan.rect,plan.base
+            self.filtered,self.full_repaired=plan.filtered,result
+            self.preview_repaired=None
+            self.view_repair('after')
+            self.status_var.set('Очистка применена и войдёт в экспорт. Ctrl+Z отменяет применение.')
+        if self.full_repaired is not None:
+            finish(self.full_repaired)
+        else:
+            self._run('Применение очистки',plan.repaired,finish,True)
+
+    def apply_noise(self,strength=None):
+        if self.worker_busy or self.src_full is None:return
+        if strength is None:strength=self.noise_var.get()
+        if strength and not ai_pack.ready():
+            messagebox.showinfo('SCUNet',ai_pack.INSTALL_NOTE,parent=self.root)
+            return
+        plan=self._plan()
+        if strength!=plan.noise:plan.filtered=None
+        plan.noise=strength
+        def finish(result):
+            self._remember()
+            self.noise_level=strength
+            self.full_rect,self.full_base=plan.rect,plan.base
+            self.filtered,self.full_repaired=plan.filtered,result
+            self.preview_repaired=None
+            self.view_repair('after')
+            self.status_var.set(f'Шумоподавление применено на {strength}%.' if strength else
+                                'Шумоподавление выключено. Остальные правки сохранены.')
+        self._run('Шумоподавление',plan.repaired,finish,True)
+
+    def smart_remove(self):
+        if not ai_pack.ready():
+            messagebox.showinfo('LaMa',ai_pack.INSTALL_NOTE,parent=self.root)
+            return
+        self.tool_var.set('Лассо')
+        self.method_var.set('LaMa • ИИ')
+        self.full_repaired=self.preview_repaired=None
+        self.view_repair('mask')
+        self.status_var.set('Обведи объект. Мазок сразу войдёт в экспорт. Нажми «После» для просмотра.')
+
+    def view_repair(self,mode):
+        if self.worker_busy:return
+        self.compare=mode=='compare'
+        if self.compare:self.status_var.set('Слева — до ретуши, справа — после. Тащи разделитель мышью.')
+        self.show_mask_var.set(mode=='mask')
+        self.show_repair_var.set(mode in ('after','compare'))
+        self._draw_right()
+
+    def _needs_ai(self):
+        return self.noise_level or (self.method_var.get()=='LaMa • ИИ' and
+                (self.auto_mask_enabled or any(s['kind'] in ('paint','lasso') for s in self.strokes)))
+
     def _render_right_array(self,arr):
         auto=self._auto_for_shape(arr.shape[:2]);mask,_=draw_strokes(arr.shape[:2],self.strokes,auto)
         if self.side_editor and self.side_editor.drag is not None:
-            return arr
-        if self.show_repair_var.get() and not self.painting and (mask.any() or any(s['kind']=='clone' for s in self.strokes)):
+            return display_rgb(arr)
+        if self.show_repair_var.get() and not self.painting and (self._needs_ai() or self.full_repaired is not None):
+            if self.full_repaired is None:
+                self._prepare_zoom(True)
+                return display_rgb(arr)
+            if self.preview_repaired is None:
+                self.preview_repaired=cv2.resize(self.full_repaired,arr.shape[1::-1],interpolation=cv2.INTER_AREA)
+            arr=self.preview_repaired
+        elif self.show_repair_var.get() and not self.painting and (mask.any() or any(s['kind'] in ('clone','heal') for s in self.strokes)):
             method=retouch.METHODS[self.method_var.get()]
             radius=float(self.radius_var.get())
             if method=='biharmonic':
@@ -937,6 +1205,7 @@ class PhotoRectApp:
         return display_rgb(arr)
 
     def _draw_right(self):
+        self._sync_repair_ui()
         c=self.right_canvas;c.delete('all')
         if self.working_preview is None:
             self.right_mapping=None
@@ -946,7 +1215,13 @@ class PhotoRectApp:
         try:
             if self.zoom_var.get()=='Вписать':
                 arr=self._render_right_array(self.working_preview)
-                self._fit_canvas(c,rotate_result(arr,self.rotate_count),'right')
+                arr=rotate_result(arr,self.rotate_count)
+                if self.compare:
+                    arr=arr.copy()
+                    cut=round(arr.shape[1]*self.divider)
+                    before=rotate_result(display_rgb(self.working_preview),self.rotate_count)
+                    arr[:,:cut]=before[:,:cut]
+                self._fit_canvas(c,arr,'right')
             else:
                 # At 100%/200% paint and inspect pixels at actual export resolution.
                 repaired=self.show_repair_var.get() and not self.painting
@@ -974,13 +1249,26 @@ class PhotoRectApp:
                         selected=mask>0
                         crop[selected]=(crop[selected].astype(np.float32)*.48+
                                         np.float32([255,57,74])*.52).astype(np.uint8)
+                if self.compare:
+                    cut=round(tw*self.divider)
+                    crop=crop.copy()
+                    before=display_rgb(rotate_result(base[y:y+rh,x:x+rw],self.rotate_count))
+                    crop[:,:cut]=before[:,:cut]
                 dw,dh=tw*zoom,th*zoom
                 out=ImageTk.PhotoImage(Image.fromarray(crop).resize((dw,dh),Image.Resampling.NEAREST),master=self.root)
                 x0,y0=(cw-dw)//2,(ch-dh)//2
                 c.create_image(x0,y0,anchor='nw',image=out)
                 self.right_image=out
                 self.right_mapping=(x0,y0,float(zoom),sx,sy,w,h)
-            if self.clone_anchor is not None and self.right_mapping is not None:
+            if self.compare and self.right_mapping is not None:
+                x0,y0=self.right_mapping[:2]
+                px=x0+round(self.right_image.width()*self.divider)
+                end=y0+self.right_image.height()
+                c.create_line(px,y0,px,end,fill='white',width=2)
+                cy=(y0+end)//2
+                c.create_oval(px-12,cy-12,px+12,cy+12,fill=ACCENT,outline='white')
+                c.create_text(px,cy,text='↔',fill='white')
+            elif self.clone_anchor is not None and self.right_mapping is not None and self.tool_var.get() in ('Штамп','Лечение'):
                 mp=self.right_mapping
                 x0,y0,s,ox,oy,w,h=mp
                 ax,ay=rotate_point(self.clone_anchor,self.rotate_count)
@@ -1008,77 +1296,183 @@ class PhotoRectApp:
                           float(np.clip(self.pan_center_start[1]-(e.y-self.pan_start[1])/s/h,0,1))]
         self._draw_right()
 
+    def _set_source(self,e):
+        if self.right_mapping is None or self.worker_busy:return
+        p=self._normalized(self.right_mapping,e.x,e.y)
+        if p is None:return
+        self.clone_anchor=p
+        if self.tool_var.get() not in ('Штамп','Лечение'):
+            self.tool_var.set('Штамп')
+        self.status_var.set('Источник выбран. Рисуй левой кнопкой по повреждению.')
+        self._draw_right()
+        return 'break'
+
+    def _brush_cursor(self,e):
+        c=self.right_canvas
+        c.delete('brush')
+        if self.right_mapping is None or self.worker_busy or self.compare:return
+        if self._normalized(self.right_mapping,e.x,e.y) is None:return
+        _,_,scale,_,_,w,h=self.right_mapping
+        radius=max(2,round(self.brush_size.get()*scale*min(w,h)/min(self._full_size())))
+        if self.tool_var.get()=='Лассо':radius=3
+        for r,color in ((radius+1,'#171717'),(radius,'white')):
+            c.create_oval(e.x-r,e.y-r,e.x+r,e.y+r,outline=color,tags='brush')
+
+    def _slide(self,e):
+        self.divider=float(np.clip((e.x-self.right_mapping[0])/self.right_image.width(),0,1))
+        self._draw_right()
+
     def _paint_start(self,e):
+        if self.worker_busy:return
+        if self.compare and self.right_mapping:
+            self.sliding=True
+            self._slide(e)
+            return
         if self.working_preview is None or self.right_mapping is None:return
         p=self._normalized(self.right_mapping,e.x,e.y)
         if p is None:return
-        if bool(e.state&0x0001) and e.num==1:
-            self.clone_anchor=p
-            self.status_var.set('Источник штампа выбран. Переключись на «Штамп» и рисуй ЛКМ.')
-            self._draw_right();return
-        if e.num==1 and self.tool_var.get()=='Штамп':
-            if self.clone_anchor is None:
-                self.status_var.set('Сначала укажи источник штампа: Shift+ЛКМ на снимке.');return
-            kind='clone'
-        else:
-            kind='paint' if e.num==1 else 'erase'
+        if e.state&0x0001 and e.num==1:return self._set_source(e)
+        kind={'Штамп':'clone','Лечение':'heal','Лассо':'lasso','Ластик':'erase'}.get(self.tool_var.get(),'paint')
+        if e.num!=1:kind='erase'
+        if kind in ('clone','heal') and self.clone_anchor is None:
+            self.status_var.set('Сначала укажи источник на снимке через Alt + ЛКМ.')
+            return
+        self.show_mask_var.set(kind not in ('clone','heal'))
+        self.show_repair_var.set(False)
         self._remember()
         w,h=self._full_size()
         radius=self.brush_size.get()/min(w,h)
         stroke={'kind':kind,'points':[p],'radius':radius}
-        if kind=='clone':stroke['source']=self.clone_anchor[:]
+        if kind in ('clone','heal'):
+            stroke['source']=self.clone_anchor[:]
+            stroke['feather']=self.feather_var.get()/100
         self.strokes.append(stroke)
         self.painting=True;self.paint_kind=kind
         self.full_repaired=self.preview_repaired=None;self._draw_right()
 
     def _paint_move(self,e):
+        if self.sliding:return self._slide(e)
         if not self.painting or not self.strokes or self.right_mapping is None:return
         p=self._normalized(self.right_mapping,e.x,e.y)
         if p is None:return
         last=self.strokes[-1]['points'][-1]
-        if np.linalg.norm(np.asarray(last)-p)<.0003:return
+        if np.linalg.norm((np.asarray(last)-p)*self._full_size())<.5:return
         self.strokes[-1]['points'].append(p)
-        self.full_repaired=self.preview_repaired=None;self._draw_right()
+        self.full_repaired=self.preview_repaired=None
+        if self.paint_kind in ('clone','heal','lasso'):
+            x0,y0,s,ox,oy,w,h=self.right_mapping
+            lx,ly=rotate_point(last,self.rotate_count)
+            self.right_canvas.create_line(x0+(lx*(w-1)-ox)*s,y0+(ly*(h-1)-oy)*s,
+                                          e.x,e.y,fill=ACCENT,width=2)
+        else:
+            self._draw_right()
+        self._brush_cursor(e)
 
     def _paint_finish(self,e):
+        self.sliding=False
         if self.painting:
             self.painting=False
-            self.full_repaired=self.preview_repaired=None;self._draw_right()
+            if self.paint_kind=='lasso' and len(self.strokes[-1]['points'])<3:
+                self.strokes.pop()
+                self.undo_stack.pop()
+                self._sync_actions()
+                self.status_var.set('Лассо • обведи участок с зажатой левой кнопкой.')
+            elif self.paint_kind in ('clone','heal'):
+                self.show_repair_var.set(True)
+            else:
+                self.status_var.set('Маска готова. Нажми «После» для просмотра результата.')
+            self.full_repaired=self.preview_repaired=None
+            self._draw_right()
 
     def auto_scratch(self):
         if self.src_full is None or self.worker_busy:return
         plan=self._plan()
         sensitivity=self.sensitivity_var.get()
+        protect={'Глаза и рот':'features','Всё лицо':True,'Выкл.':False}[self.protect_var.get()]
+        options=(self.lines_var.get(),self.dust_var.get(),self.ai_lines_var.get(),protect)
         def work(report):
             base=plan.adjusted(report)
-            report('Поиск царапин в полном разрешении…')
-            mask=suggest_scratch_mask(base,sensitivity)
-            return mask,int(np.count_nonzero(mask))
+            mask,faces=restoration.propose(base,sensitivity,*options,report)
+            return mask,int(np.count_nonzero(mask)),faces
         def finish(result):
             self._remember()
             self.full_rect,self.full_base=plan.rect,plan.base
-            self.auto_mask_full,count=result
+            self.auto_mask_full,count,faces=result
+            if not count:
+                self.auto_mask_full=None
+            if count and options[0] and options[2] and self.method_var.get()=='Telea':self.method_var.set('LaMa • ИИ')
+            self.compare=False
             self.mask_id=None
-            self.auto_mask_enabled=True
+            self.auto_mask_enabled=bool(count)
             self.approve_auto_var.set(False)
             self.full_repaired=self.preview_repaired=None
             self.show_mask_var.set(True)
             self.show_repair_var.set(False)
             self._draw_right()
-            self.status_var.set(f'Найдено {count:,} пикселей. Проверь красную маску, ошибочные участки сотри правой кнопкой.')
-        self._run('Поиск царапин',work,finish)
+            note=f'Защищено лиц {faces}. ' if faces is not None else ''
+            if count:
+                self.status_var.set(f'{note}Проверь маску и нажми «Применить очистку». ПКМ стирает ошибки.')
+            else:
+                self.status_var.set('Дефекты не найдены. Попробуй увеличить чувствительность.')
+        self._run('Поиск дефектов',work,finish,True)
 
     def clear_auto(self):
         if not self.auto_mask_enabled:return
         self._remember();self.auto_mask_enabled=False
         self.auto_mask_full=None;self.approve_auto_var.set(False);self.full_repaired=self.preview_repaired=None
         self._draw_right()
-        self.status_var.set('Автоматические предложения убраны, ручные штрихи сохранены.')
+        self.status_var.set('Очистка сброшена. Ручные мазки и шумоподавление сохранены.')
+
+    def next_repair_method(self):
+        if self.worker_busy or self.src_full is None:return
+        methods=list(retouch.METHODS)
+        start=methods.index(self.method_var.get())
+        for name in methods[start+1:]+methods[:start]:
+            if retouch.METHODS[name]=='lama' and not ai_pack.ready():continue
+            if name=='Бигармоника' and not retouch.available():continue
+            self._remember()
+            self.method_var.set(name)
+            self._repair_changed()
+            break
+
+    def manage_strokes(self):
+        if self.worker_busy:return
+        if not self.strokes:
+            self.status_var.set('Ручных мазков пока нет.')
+            return
+        dialog=tk.Toplevel(self.root)
+        dialog.title('Ручная ретушь')
+        dialog.transient(self.root)
+        dialog.grab_set()
+        panel=ttk.Frame(dialog,padding=10)
+        panel.pack(fill='both',expand=True)
+        edits=tk.Listbox(panel,background=self.palette.well,foreground=self.palette.ink,
+                         width=41,height=12,selectmode='extended',exportselection=False)
+        edits.pack(fill='both',expand=True)
+        labels={'clone':'Штамп','heal':'Лечение','lasso':'Лассо','erase':'Ластик','paint':'Кисть'}
+        for i,stroke in enumerate(self.strokes,1):
+            a,b=rotate_point((stroke.get('points') or [[0,0]])[0],self.rotate_count)
+            edits.insert('end',f'{i:03}   {labels[stroke["kind"]]}   •   {a:.0%}, {b:.0%}')
+        edits.selection_set('end')
+        edits.see('end')
+        def remove_selected():
+            ids=set(edits.curselection())
+            if not ids:return
+            dialog.destroy()
+            self._remember()
+            self.strokes=[s for i,s in enumerate(self.strokes) if i not in ids]
+            self.full_repaired=self.preview_repaired=None
+            self.view_repair('mask')
+        ttk.Button(panel,text='Убрать выбранные мазки',command=remove_selected,
+                   style='Flat.TButton').pack(fill='x',pady=(8,0))
 
     def clear_repairs(self):
-        if not self.strokes and not self.auto_mask_enabled:return
-        if not messagebox.askyesno('Очистить ретушь','Удалить все штрихи и маску трещин?',parent=self.root):return
+        if not self.strokes and not self.auto_mask_enabled and not self.noise_level:return
+        if not messagebox.askyesno('Очистить ретушь','Удалить все штрихи, автомаску и шумоподавление?',parent=self.root):return
         self._remember();self.strokes=[];self.auto_mask_full=None;self.auto_mask_enabled=False
+        self.noise_level=0
+        self.filtered=None
+        self.clone_anchor=None
         self.approve_auto_var.set(False)
         self.full_repaired=self.preview_repaired=None;self._draw_right()
 
@@ -1089,7 +1483,7 @@ class PhotoRectApp:
             return
         self._remember()
         self.glare_enabled=self.glare_var.get()
-        self.full_base=self.full_repaired=self.preview_repaired=None
+        self.filtered=self.full_base=self.full_repaired=self.preview_repaired=None
         self._draw_right()
 
     def add_glare_photo(self):
@@ -1131,7 +1525,7 @@ class PhotoRectApp:
             self.glare_enabled=True
             self.glare_var.set(True)
             self.glare_second_path=str(Path(path).resolve())
-            self.full_base=self.full_repaired=self.preview_repaired=None
+            self.filtered=self.full_base=self.full_repaired=self.preview_repaired=None
             self._draw_right()
             self.status_var.set(f'Второй кадр подключён (совмещение {quality:.2f}). '
                                 'Сверь области бликов на 100%: автоматическая замена может ошибаться.')
@@ -1140,8 +1534,7 @@ class PhotoRectApp:
     def _project_data(self,project_path,encode=True):
         if self.source_path is None:raise ValueError('Нет открытого снимка.')
         src_path=Path(self.source_path)
-        try: source=os.path.relpath(src_path,Path(project_path).parent)
-        except ValueError:source=str(src_path)
+        source=app_paths.project_reference(src_path,project_path)
         h,w=self.src_work.shape[:2]
         q=self.quad.astype(np.float64);q[:,0]/=w;q[:,1]/=h
         return {
@@ -1156,8 +1549,10 @@ class PhotoRectApp:
             'custom_w':self.custom_w.get(),'custom_h':self.custom_h.get(),
             'gray':self.gray_var.get(),'contrast':self.contrast_var.get(),
             'brightness':self.brightness_var.get(),'illumination':self.illumination_var.get(),
+            'fade':self.fade_var.get(),
             'auto':self.auto_mask_enabled,'auto_approved':self.approve_auto_var.get(),
-            'sensitivity':self.sensitivity_var.get(),
+            'sensitivity':self.sensitivity_var.get(),'noise':self.noise_level,
+            'show_repair':self.show_repair_var.get(),
             'method':self.method_var.get(),'inpaint_radius':self.radius_var.get(),
             'strokes':self.strokes,'glare_source':self.glare_second_path if self.glare_aligned is not None else None,
             'glare_enabled':self.glare_enabled,
@@ -1198,7 +1593,7 @@ class PhotoRectApp:
     def load_project_file(self,path):
         if self.worker_busy:return
         def read(data):
-            original=Path(path).parent/data['source']
+            original=app_paths.resolve_reference(path,data['source'])
             if not original.exists():
                 replacement=filedialog.askopenfilename(parent=self.root,title='Укажи исходное фото для проекта')
                 if not replacement:return
@@ -1223,7 +1618,10 @@ class PhotoRectApp:
             self.gray_var.set(data.get('gray',True));self.contrast_var.set(data.get('contrast',100))
             self.brightness_var.set(data.get('brightness',0))
             self.illumination_var.set(data.get('illumination',0))
+            self.fade_var.set(data.get('fade',0))
             self.sensitivity_var.set(data.get('sensitivity',50))
+            self.noise_level=int(np.clip(data.get('noise',0),0,100))
+            self.noise_var.set(self.noise_level or 35)
             method=data.get('method','Telea')
             self.method_var.set(method if method in retouch.METHODS else 'Telea')
             self.radius_var.set(data.get('inpaint_radius',2.2))
@@ -1234,6 +1632,9 @@ class PhotoRectApp:
                 self.auto_mask_full=mask
                 self.auto_mask_enabled=True
                 self.approve_auto_var.set(bool(data.get('auto_approved',False)))
+            if data.get('show_repair') and not self._needs_ai():
+                self.show_mask_var.set(False)
+                self.show_repair_var.set(True)
             self._draw_right()
             if method=='Бигармоника' and not retouch.available():
                 self.status_var.set(retouch.INSTALL_NOTE)
@@ -1255,11 +1656,81 @@ class PhotoRectApp:
             raise ValueError('Для 16 бит выбери PNG, TIFF или JPEG без потерь.')
         return mode,FORMATS[mode][1]
 
+    def recover_faded(self):
+        if self.worker_busy or self.src_full is None:return
+        self._remember()
+        self.fade_var.set(84)
+        self.compare=False
+        self.show_mask_var.set(False)
+        self.show_repair_var.set(False)
+        if self.preview_job is not None:self.root.after_cancel(self.preview_job)
+        self._tone_changed()
+        self.status_var.set('Восстановлен диапазон яркости. Настрой силу ползунком или нажми Ctrl+Z.')
+
+    def finish_copy(self):
+        if self.worker_busy or self.src_full is None:return
+        strength=self.face_strength.get()
+        color=self.colorize_var.get()
+        upscale=self.upscale_var.get()
+        choices={'gfpgan':strength,'ddcolor':color,'realesrgan':upscale}
+        if not any(choices.values()):
+            self.status_var.set('Выбери улучшение для ИИ-копии или экспортируй фото обычной кнопкой.')
+            return
+        if not ai_pack.ready():
+            messagebox.showinfo('Финиш',ai_pack.INSTALL_NOTE,parent=self.root)
+            return
+        missing=[k for k,v in choices.items() if v and not ai_pack.extra_ready(k)]
+        if missing and not messagebox.askokcancel('Дополнительные модели',
+             'Загрузить модели '+', '.join(missing)+' и их зависимости? До 1,5 ГБ. Фото останется на компьютере.',
+             parent=self.root):return
+        plan=self._plan(export=True)
+        turns=self.rotate_count
+        cached=self.full_repaired if (not self.auto_mask_enabled or self.approve_auto_var.get()) else None
+        def work(report):
+            base=cached if cached is not None else plan.repaired(report)
+            result=restoration.finish_image(rotate_result(base,turns),strength,color,upscale,report)
+            preview=display_rgb(fit_image(result,760)[0])
+            return result,preview
+        def finish(pair):
+            image,preview=pair
+            h,w=image.shape[:2]
+            dialog=tk.Toplevel(self.root)
+            dialog.title(f'ИИ-копия • {w} × {h}')
+            dialog.transient(self.root)
+            dialog.grab_set()
+            dialog.configure(background=self.palette.bg)
+            footer=ttk.Frame(dialog,padding=8)
+            footer.pack(side='bottom',fill='x')
+            limit=max(240,min(760,self.root.winfo_screenheight()-200,self.root.winfo_screenwidth()-120))
+            photo=ImageTk.PhotoImage(Image.fromarray(fit_image(preview,limit)[0]),master=dialog)
+            view=ttk.Label(dialog,image=photo)
+            view.image=photo
+            view.pack()
+            def save():
+                try:
+                    mode,ext=self._format()
+                    path=filedialog.asksaveasfilename(parent=dialog,defaultextension=ext,
+                        initialfile=Path(self.source_path).stem+'_AI'+ext,
+                        filetypes=[(FORMATS[mode][0],'*'+ext)])
+                    if not path:return
+                    if Path(path).resolve()==Path(self.source_path).resolve():
+                        raise ValueError('Нельзя перезаписывать исходный файл.')
+                except Exception as exc:
+                    messagebox.showerror('Сохранение',str(exc),parent=dialog)
+                    return
+                dialog.destroy()
+                self._run('Сохранение ИИ-копии',lambda report:export_image(path,image,mode),
+                          lambda _:self.status_var.set(f'Сохранено • {w} × {h} • {path}'))
+            ttk.Button(footer,text='Закрыть',style='Quiet.TButton',command=dialog.destroy).pack(side='left')
+            ttk.Button(footer,text='Сохранить копию',style='Flat.TButton',command=save).pack(side='right')
+        self._run('ИИ-копия',work,finish,True)
+
     def save_image(self,archive=False):
         if self.src_full is None or self.worker_busy:return
         try:
             mode,ext=self._format()
             plan=self._plan(export=True)
+            cached=self.full_repaired if not self.auto_mask_enabled or self.approve_auto_var.get() else None
             turns=self.rotate_count
             number=f'_{self.candidate_index+1:02d}' if self._is_scan() else ''
             name=Path(self.source_path).stem+number+('_архивный' if archive else '_восстановлено')
@@ -1274,7 +1745,7 @@ class PhotoRectApp:
             messagebox.showerror('Экспорт',str(exc),parent=self.root)
             return
         def work(report):
-            image=plan.geometry(report) if archive else plan.repaired(report)
+            image=plan.geometry(report) if archive else (cached if cached is not None else plan.repaired(report))
             image=rotate_result(image,turns)
             report('Запись • '+FORMATS[mode][0]+'…')
             export_image(path,image,mode)
@@ -1282,7 +1753,7 @@ class PhotoRectApp:
         def finish(size):
             h,w=size
             self.status_var.set(f'Сохранено • {w} × {h} • {FORMATS[mode][0]} • {Path(path).name}')
-        self._run('Экспорт',work,finish)
+        self._run('Экспорт',work,finish,not archive and (plan.noise>0 or plan.method=='lama'))
 
     def save_scan(self):
         if self.worker_busy or not self._is_scan():return

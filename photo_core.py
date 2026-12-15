@@ -346,12 +346,55 @@ def correct_illumination(image: np.ndarray, strength: float = 0.) -> np.ndarray:
     return result
 
 
+def recover_faded(image, strength):
+    """Stretch faded tones gently, with soft shoulders and a shared RGB gain."""
+    strength=float(np.clip(strength,0,1))
+    if not strength:return image
+    h,w=image.shape[:2]
+    small=fit_image(image,1200)[0]
+    mono=image.ndim==2
+    limit=np.iinfo(image.dtype).max
+    sample=small.astype(np.float32)/limit
+    lum=sample if mono else cv2.cvtColor(sample,cv2.COLOR_RGB2GRAY)
+    # Ignore most of the paper edge and rare specks in the tone statistics.
+    dy,dx=lum.shape[0]//30,lum.shape[1]//30
+    inside=lum[dy:len(lum)-dy,dx:lum.shape[1]-dx]
+    lo,hi=np.percentile(inside,[.35,99.65]).astype(np.float32)
+    if hi-lo<.025:return image
+    gain=min(3.5,.88/(hi-lo))
+    center=(lo+hi)*.5
+    local=cv2.GaussianBlur(lum,(0,0),max(1.,min(lum.shape)*.015))
+    local=cv2.resize(local,(w,h),interpolation=cv2.INTER_LINEAR)
+    tint=0.
+    if not mono:
+        rgb=sample.reshape(-1,3)
+        offset=np.median(rgb[::8],axis=0)
+        # A near-monochrome print often has an almost constant paper tint.
+        chroma=rgb[::8]-lum.ravel()[::8,None]
+        if np.percentile(np.std(chroma,axis=0),90)<.045:
+            tint=offset-np.dot(offset,np.float32([.299,.587,.114]))
+    out=np.empty_like(image)
+    for y in range(0,h,128):
+        tile=image[y:y+128].astype(np.float32)/limit
+        light=tile if mono else cv2.cvtColor(tile,cv2.COLOR_RGB2GRAY)
+        detail=np.clip(light-local[y:y+128],-.06,.06)
+        mapped=(light-center+.32*detail)*gain+.5
+        mapped=np.where(mapped<.08,.0064/np.maximum(.08,.16-mapped),mapped)
+        mapped=np.where(mapped>.92,1-.0064/np.maximum(.08,mapped-.84),mapped)
+        if not mono:
+            mapped=mapped[:,:,None]+(tile-light[:,:,None]-tint)*min(1.1,gain)
+        out[y:y+128]=np.rint(np.clip(tile+(mapped-tile)*strength,0,1)*limit)
+    return out
+
+
 def adjust_photo(image: np.ndarray, grayscale: bool = False, contrast: float = 1.,
-                 brightness: float = 0., illumination: float = 0.) -> np.ndarray:
+                 brightness: float = 0., illumination: float = 0., fade: float = 0.) -> np.ndarray:
     if grayscale and image.ndim == 3:
         image = cv2.cvtColor(image,cv2.COLOR_RGB2GRAY)
     if illumination:
         image = correct_illumination(image, illumination)
+    if fade:
+        image = recover_faded(image,fade)
     if contrast == 1. and brightness == 0:
         return image.copy()
     maxval = 65535. if image.dtype == np.uint16 else 255.
@@ -403,7 +446,7 @@ def draw_strokes(shape: tuple[int,int], strokes: list[dict], auto: np.ndarray | 
     result = auto.copy() if auto is not None else np.zeros((h,w),np.uint8)
     clones = []
     for stroke in strokes:
-        if stroke.get('kind') == 'clone':
+        if stroke.get('kind') in ('clone','heal'):
             clones.append(stroke)
             continue
         pts = stroke.get('points', [])
@@ -412,6 +455,9 @@ def draw_strokes(shape: tuple[int,int], strokes: list[dict], auto: np.ndarray | 
         radius = max(1,round(float(stroke.get('radius',.002))*min(w,h)))
         color = 255 if stroke.get('kind') == 'paint' else 0
         xy = [(round(np.clip(x,0,1)*(w-1)),round(np.clip(y,0,1)*(h-1))) for x,y in pts]
+        if stroke.get('kind')=='lasso':
+            if len(xy)>=3:cv2.fillPoly(result,[np.int32(xy)],255)
+            continue
         cv2.circle(result,xy[0],radius,color,-1,cv2.LINE_8)
         for p,q in zip(xy,xy[1:]):
             cv2.line(result,p,q,color,max(1,2*radius),cv2.LINE_8)
@@ -450,7 +496,7 @@ def draw_strokes_crop(full_shape: tuple[int,int], rect: tuple[int,int,int,int],
     if mask.shape!=(height,width):
         raise ValueError('Размеры автомаски и области не совпадают.')
     for stroke in strokes:
-        if stroke.get('kind')=='clone':
+        if stroke.get('kind') in ('clone','heal'):
             continue
         pts=stroke.get('points',[])
         if not pts:
@@ -462,6 +508,9 @@ def draw_strokes_crop(full_shape: tuple[int,int], rect: tuple[int,int,int,int],
         # Reject strokes outside crop with a margin, unless a segment crosses it.
         if max(p[0] for p in xy)<-radius or min(p[0] for p in xy)>=width+radius or \
            max(p[1] for p in xy)<-radius or min(p[1] for p in xy)>=height+radius:
+            continue
+        if stroke.get('kind')=='lasso':
+            if len(xy)>=3:cv2.fillPoly(mask,[np.int32(xy)],255)
             continue
         cv2.circle(mask,xy[0],radius,c,-1)
         for p,q in zip(xy,xy[1:]):
@@ -489,10 +538,11 @@ def apply_clones(image: np.ndarray, clones: list[dict]) -> np.ndarray:
         xy = [(round(np.clip(x,0,1)*(w-1)),round(np.clip(y,0,1)*(h-1))) for x,y in points]
         # Intersect the two rectangles first. Never build full-size coordinate
         # grids, even when cloning across the diagonal of a large scan.
-        x_min = max(0, dx, min(p[0] for p in xy)-radius)
-        x_max = min(w, w+dx, max(p[0] for p in xy)+radius+1)
-        y_min = max(0, dy, min(p[1] for p in xy)-radius)
-        y_max = min(h, h+dy, max(p[1] for p in xy)+radius+1)
+        margin=radius+max(4,radius//2) if stroke.get('kind')=='heal' else radius
+        x_min = max(0, dx, min(p[0] for p in xy)-margin)
+        x_max = min(w, w+dx, max(p[0] for p in xy)+margin+1)
+        y_min = max(0, dy, min(p[1] for p in xy)-margin)
+        y_max = min(h, h+dy, max(p[1] for p in xy)+margin+1)
         if x_min>=x_max or y_min>=y_max:continue
         mask = np.zeros((y_max-y_min,x_max-x_min),np.uint8)
         local = [(x-x_min,y-y_min) for x,y in xy]
@@ -501,7 +551,16 @@ def apply_clones(image: np.ndarray, clones: list[dict]) -> np.ndarray:
             cv2.line(mask,a,b,255,2*radius)
             cv2.circle(mask,b,radius,255,-1)
         src=image[y_min-dy:y_max-dy,x_min-dx:x_max-dx]
-        cv2.copyTo(src,mask,result[y_min:y_max,x_min:x_max])
+        dst=result[y_min:y_max,x_min:x_max]
+        heal=stroke.get('kind')=='heal'
+        feather=max(0.,min(1.,float(stroke.get('feather',0))))
+        if not heal and not feather:
+            cv2.copyTo(src,mask,dst)
+            continue
+        # Only blend within the painted region. Estimate local illumination
+        # from a clean ring, excluding the actual defect from the estimate.
+        from restoration import transfer
+        transfer(src,dst,mask,radius,feather,heal)
     return result
 
 
@@ -511,6 +570,9 @@ def inpaint_image(image: np.ndarray, mask: np.ndarray, radius: float = 2.2,
         raise ValueError('Размер маски должен совпадать с размером снимка.')
     if not mask.any():
         return image.copy()
+    if method=='lama':
+        from restoration import remove
+        return remove(image,mask,lambda _:None)
     if method=='biharmonic':
         from retouch import biharmonic
         return biharmonic(image,mask)
@@ -524,9 +586,13 @@ def inpaint_image(image: np.ndarray, mask: np.ndarray, radius: float = 2.2,
 
 
 def apply_repairs(image: np.ndarray, strokes: list[dict], auto_mask: np.ndarray | None,
-                  method: str='telea', radius: float=2.2) -> tuple[np.ndarray, np.ndarray]:
+                  method: str='telea', radius: float=2.2, report=lambda _:None) -> tuple[np.ndarray, np.ndarray]:
     mask, clones = draw_strokes(image.shape[:2],strokes,auto_mask)
-    repaired = inpaint_image(image,mask,radius,method) if mask.any() else image.copy()
+    if method=='lama' and mask.any():
+        from restoration import remove
+        repaired = remove(image,mask,report)
+    else:
+        repaired = inpaint_image(image,mask,radius,method) if mask.any() else image.copy()
     return apply_clones(repaired,clones),mask
 
 
@@ -602,6 +668,6 @@ def load_project(path: str | Path) -> dict[str,Any]:
     if len(obj.get('strokes',[]))>3000:
         raise ValueError('Слишком много ретуширующих штрихов.')
     for stroke in obj.get('strokes',[]):
-        if stroke.get('kind') not in ('paint','erase','clone') or len(stroke.get('points',[]))>50000:
+        if stroke.get('kind') not in ('paint','erase','clone','heal','lasso') or len(stroke.get('points',[]))>50000:
             raise ValueError('Некорректные данные кисти.')
     return obj
