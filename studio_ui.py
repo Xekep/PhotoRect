@@ -1,5 +1,6 @@
 """PhotoRect workspace, including the light and dark palettes."""
 from dataclasses import dataclass
+import json
 from app_paths import config_dir
 import tkinter as tk
 from tkinter import ttk, font
@@ -30,6 +31,36 @@ ACCENT = '#2d81ff'
 RED = '#d63832'
 MONO = ('Consolas', -12, 'bold')
 PREFERENCE = config_dir()/'theme.txt'
+
+
+JPEG_PRESETS=(92,95,98,100)
+
+
+def export_preferences():
+    try:
+        data=json.loads(PREFERENCE.with_name('export.json').read_text(encoding='utf8'))
+        mode,quality=data['mode'],data['quality']
+        if mode in FORMATS and type(quality) is int and 1<=quality<=100:
+            return mode,quality
+    except (OSError,ValueError,TypeError,KeyError):
+        pass
+    return 'jpeg',95
+
+
+def remember_export(mode,quality):
+    path=PREFERENCE.with_name('export.json')
+    path.parent.mkdir(parents=True,exist_ok=True)
+    path.write_text(json.dumps(dict(mode=mode,quality=quality)),encoding='utf8')
+
+
+def format_title(mode,quality):
+    return f'JPEG {quality}' if mode=='jpeg' else FORMATS[mode][0]
+
+
+def size_text(size):
+    if size<1000:return f'{size} Б'
+    if size<1_000_000:return f'{size/1000:.1f} КБ'.replace('.',',')
+    return f'{size/1_000_000:.2f} МБ'.replace('.',',')
 
 
 def initial_palette():
@@ -106,7 +137,7 @@ def style(root, p):
                      font=(root.medium,-13),padding=(10,6),width=0,anchor='center',borderwidth=0)
         st.map(name,foreground=[('disabled',p.muted),('selected',p.on_inverse),('pressed',p.bg),
                                 ('active',p.bg if primary else p.blue),('focus',p.bg if primary else p.ink)])
-    st.configure('Small.Quiet.TButton',padding=(6,4))
+    st.configure('Small.Quiet.TButton',padding=(5,4))
     st.configure('Small.Solid.TButton',padding=(6,4))
     st.configure('Tab.TRadiobutton',padding=(3,8),font=(root.medium,-12))
     st.configure('Tool.Tab.TRadiobutton',padding=(4,5))
@@ -191,6 +222,68 @@ def draw_welcome(app):
     c.create_text(x,y+87,text='JPEG   PNG   TIFF   WEBP   BMP',font=MONO,fill=p.blue)
 
 
+def face_dialog(app, items):
+    '''Edit thumbnail strengths without running a generative model on every face.'''
+    from PIL import Image, ImageTk
+    dialog=tk.Toplevel(app.root)
+    dialog.title('Восстановление лиц')
+    dialog.configure(bg=app.palette.bg)
+    dialog.resizable(False,False)
+    dialog.transient(app.root)
+    dialog.grab_set()
+    dialog.bind('<Escape>',lambda e:dialog.destroy())
+    body=ttk.Frame(dialog,padding=16)
+    body.pack()
+    ttk.Label(body,text='Сила восстановления, %',style='Section.TLabel').pack(anchor='w')
+    ttk.Label(body,text='При 0% лицо останется без обработки. Настройки действуют на ИИ-копию.',
+              style='Muted.TLabel').pack(anchor='w',pady=(3,10))
+    rows=ttk.Frame(body)
+    rows.pack(fill='x')
+    levels=[tk.IntVar(master=dialog,value=item[3]) for item in items]
+    def show(start):
+        for widget in rows.winfo_children():widget.destroy()
+        for i in range(start,min(start+4,len(items))):
+            line=ttk.Frame(rows,padding=(0,4))
+            line.pack(fill='x')
+            thumb=ImageTk.PhotoImage(Image.fromarray(items[i][2]),master=dialog)
+            label=ttk.Label(line,image=thumb)
+            label.image=thumb
+            label.pack(side='left')
+            ttk.Label(line,text=f'№ {i+1}').pack(side='left',padx=12)
+            p=app.palette
+            scale=tk.Scale(line,from_=0,to=100,variable=levels[i],orient='horizontal',
+                           showvalue=False,width=10,sliderlength=14,bd=0,highlightthickness=1,
+                           bg=p.inverse,activebackground=p.blue,troughcolor=p.line,
+                           highlightbackground=p.bg,highlightcolor=p.blue)
+            scale.pack(side='left',expand=True,fill='x')
+            ttk.Label(line,textvariable=levels[i],style='Blue.TLabel',width=4,anchor='e').pack(side='right')
+        back.configure(command=lambda:show(start-4))
+        forward.configure(command=lambda:show(start+4))
+        back.state(['disabled' if start==0 else '!disabled'])
+        forward.state(['disabled' if start+4>=len(items) else '!disabled'])
+        page.configure(text=f'{start//4+1} / {(len(items)+3)//4}')
+    def save(same=False):
+        app._remember()
+        app._set_face_levels([] if same else [[x,y,value.get()] for (x,y,_,_),value in zip(items,levels)])
+        app.status_var.set('Настройки лиц сохранены. Для ИИ-копии нажми «Просмотр и сохранение».')
+        dialog.destroy()
+    nav=ttk.Frame(body)
+    if len(items)>4:nav.pack(fill='x',pady=4)
+    back=ttk.Button(nav,text='Назад',style='Small.Quiet.TButton')
+    back.pack(side='left')
+    forward=ttk.Button(nav,text='Далее',style='Small.Quiet.TButton')
+    forward.pack(side='right')
+    page=ttk.Label(nav,style='Mono.TLabel',anchor='center')
+    page.pack(fill='x',expand=True)
+    show(0)
+    buttons=ttk.Frame(body,padding=(0,12,0,0))
+    buttons.pack(fill='x')
+    ttk.Button(buttons,text='Общий ползунок',command=lambda:save(True),
+               style='Quiet.TButton').pack(side='left')
+    ttk.Button(buttons,text='Применить',command=save,style='Solid.TButton').pack(side='right')
+    ttk.Button(buttons,text='Отмена',command=dialog.destroy,style='Quiet.TButton').pack(side='right',padx=6)
+
+
 def build(app,ratios):
     root = app.root
     app.sliders,app.combos = [],[]
@@ -251,6 +344,7 @@ def build(app,ratios):
                 scale.bind('<'+key+'>',begin,add='+')
             scale.bind('<ButtonRelease-1>',finish,add='+')
             scale.bind('<KeyRelease>',finish,add='+')
+        return scale
 
     def group(parent,text):
         rule(parent)
@@ -322,12 +416,25 @@ def build(app,ratios):
     button(actions,'Сохранить проект',app.save_project_dialog,
            tip=f'Сохранить редактируемые настройки  ·  {mod}Shift+S',photo=True).pack(side='left',padx=(7,0))
     app.undo_button=button(actions,'Отменить',app.undo,tip=f'Отменить последнюю правку  ·  {mod}Z')
-    app.undo_button.pack(side='left',padx=(14,0))
+    app.undo_button.pack(side='left',padx=(8,0))
     app.export_button=button(actions,'  Экспорт  ',app.save_image,'Solid',
                              f'Сохранить результат в выбранном формате  ·  {mod}S',photo=True)
     app.export_button.pack(side='right',fill='y',padx=(8,0))
-    app.format_var=tk.StringVar(value=FORMATS['png'][0])
-    combo(actions,app.format_var,[f[0] for f in FORMATS.values()],width=26).pack(side='right',fill='y')
+    app.size_button=button(actions,'Размер',lambda:app.save_image(measure=True),'Small.Quiet',
+                           'Рассчитать размер выбранного фото с правками без записи на диск',photo=True)
+    app.size_button.configure(width=9)
+    app.size_button.pack(side='right',fill='y',padx=(6,0))
+    app.preferred_mode,quality=export_preferences()
+    app.format_var=tk.StringVar(value=format_title(app.preferred_mode,quality))
+    app.quality_var=tk.IntVar(value=quality)
+    app.format_box=combo(actions,app.format_var,[],width=14)
+    app.format_box.pack(side='right',fill='y')
+    hint(app.format_box,'Формат экспорта. JPEG 95 подходит для повседневного сохранения.')
+    app.quality_scale=tk.Scale(actions,variable=app.quality_var,from_=1,to=100,
+                              orient='horizontal',showvalue=False,length=106,width=9,sliderlength=10,
+                              sliderrelief='flat',bd=0,highlightthickness=1)
+    app.sliders.append(app.quality_scale)
+    hint(app.quality_scale,'Качество JPEG от 1 до 100. Вправо — больше деталей и крупнее файл.')
 
     work=ttk.Frame(content,padding=(18,1,18,14))
     work.pack(fill='both',expand=True)
@@ -335,19 +442,20 @@ def build(app,ratios):
     side.pack(side='right',fill='y',padx=(15,0))
     side.pack_propagate(False)
     tabs=row(side)
-    tabs.columnconfigure((0,1,2,3),weight=1)
+    tabs.columnconfigure((0,1,2,3,4),weight=1)
     stack=ttk.Frame(side,style='Rule.TFrame',padding=(1,0,1,1))
     stack.pack(fill='both',expand=True)
     stack.rowconfigure(0,weight=1)
     stack.columnconfigure(0,weight=1)
     app.tool_page=tk.StringVar(value='Обработка')
-    edit,repair,clean,finish=pages=[ttk.Frame(stack) for _ in range(4)]
+    edit,lighting,repair,clean,finish=pages=[ttk.Frame(stack) for _ in range(5)]
     app.tabs={}
     def show_page(selected):
         for page in pages:
             if page is selected:page.grid()
             else:page.grid_remove()
-    for col,(title,page) in enumerate((('Обработка',edit),('Ретушь',repair),('Очистка',clean),('Финиш',finish))):
+        if app.compare:app.view_repair('compare')
+    for col,(title,page) in enumerate((('Обработка',edit),('Свет',lighting),('Ретушь',repair),('Очистка',clean),('Финиш',finish))):
         page.grid(row=0,column=0,sticky='nsew')
         tab=ttk.Radiobutton(tabs,text=title,variable=app.tool_page,value=title,
                             style='Tab.TRadiobutton',command=lambda p=page:show_page(p))
@@ -396,6 +504,33 @@ def build(app,ratios):
     app.batch_button=button(export,'Все фото со скана',app.save_scan,'Flat')
     app.batch_button.pack(fill='x',pady=2)
     app.batch_button.state(['disabled'])
+
+    tone=group(lighting,'Свет и детали')
+    for key,caption,low,description in [
+        ('clahe','Местный контраст',0,'CLAHE усиливает детали на выцветших участках.'),
+        ('retinex','Retinex',0,'Выравнивает освещение на разных масштабах.'),
+        ('shadows','Тени',-100,'Вправо — осветлить тёмные участки.'),
+        ('highlights','Света',-100,'Влево — приглушить слишком яркие участки.'),
+        ('spots','Цветные пятна',0,'Для однотонных отпечатков. Ослабляет пятна, сохраняя общий оттенок бумаги.')
+    ]:
+        scale=slider(tone,caption,app.light_vars[key],low,100,app._tone_slider)
+        hint(scale,description)
+    r=row(tone,3)
+    app.light_preset=button(r,'Выцветшее фото',app.light_preset_apply,'Flat',photo=True)
+    app.light_preset.pack(side='left',fill='x',expand=True)
+    button(r,'Сброс',app.reset_light,tip='Обнулить пять ползунков. Мазки сохранятся.',
+           photo=True).pack(side='right',padx=(6,0))
+    local=group(lighting,'Местная коррекция')
+    app.light_toggle=ttk.Checkbutton(local,text='Кисть света',variable=app.light_brush,
+                                     command=app.toggle_light_brush)
+    app.light_toggle.pack(anchor='w')
+    slider(local,'Радиус, %',app.light_radius,1,30)
+    slider(local,'Яркость',app.light_amount,-100,100)
+    slider(local,'Детали',app.light_detail,0,100)
+    label(local,'Рисуй по результату. ПКМ стирает свет.\nНастройки действуют на новые мазки.','Muted.').pack(anchor='w',pady=3)
+    app.remove_light=button(local,'Убрать мазки света',app.clear_light_brush,'Small.Quiet')
+    app.remove_light.pack(fill='x',pady=3)
+    hint(app.light_preset,'Мягкая коррекция света и контраста. Сравни результат шторкой «Сравнить».')
 
     brush=group(repair,'Ручная ретушь')
     button(brush,'Удалить объект  •  LaMa',app.smart_remove,'Flat',
@@ -480,10 +615,12 @@ def build(app,ratios):
     button(fade,'Автоуровни',app.recover_faded,'Flat',photo=True).pack(fill='x',pady=3)
     label(fade,'Свет и контраст. Действует и при\nобычном экспорте.','Muted.').pack(anchor='w',pady=2)
     final=group(finish,'Отдельная ИИ-копия')
-    slider(final,'Лица, %',app.face_strength,0,100)
+    app.face_scale=slider(final,'Все лица, %',app.face_strength,0,100)
+    app.face_button=button(final,'Выбрать лица',app.choose_faces,photo=True)
+    app.face_button.pack(fill='x',pady=2)
     check(final,'Раскрасить • DDColor',app.colorize_var)
     check(final,'Увеличить ×2 • Real-ESRGAN',app.upscale_var)
-    label(final,'GFPGAN может изменить черты лица.\nЦвета подбирает нейросеть.\nДля отключения лиц выстави 0.','Muted.').pack(anchor='w',pady=5)
+    label(final,'GFPGAN может изменить черты лица.\nНоль отключает восстановление.','Muted.').pack(anchor='w',pady=5)
     button(final,'Просмотр и сохранение',app.finish_copy,'Flat',photo=True).pack(fill='x',pady=4)
     label(final,'При первом запуске загрузятся\nтолько выбранные модели.','Muted.').pack(anchor='w',pady=2)
     glare=group(repair,'Блики')

@@ -6,6 +6,7 @@ inpainting are NOT authentic archival data. Source files are never overwritten.
 from __future__ import annotations
 
 import json
+import light_tools
 import os
 import tempfile
 import struct
@@ -23,11 +24,11 @@ Image.MAX_IMAGE_PIXELS = MAX_PIXELS
 
 # The two JPEG modes share an extension but use different encoders.
 FORMATS = {
-    'png': ('PNG · оптимизированный', '.png'),
-    'lossless': ('JPEG · без потерь (SOF3)', '.jpg'),
-    'jpeg': ('JPEG · качество 100 (4:4:4)', '.jpg'),
-    'tiff': ('TIFF · без потерь', '.tif'),
-    'webp': ('WebP · без потерь', '.webp'),
+    'png': ('PNG без потерь', '.png'),
+    'lossless': ('JPEG без потерь', '.jpg'),
+    'jpeg': ('JPEG', '.jpg'),
+    'tiff': ('TIFF без потерь', '.tif'),
+    'webp': ('WebP без потерь', '.webp'),
 }
 
 
@@ -106,11 +107,18 @@ def load_rgb(path: str | Path) -> np.ndarray:
     return np.ascontiguousarray(arr)
 
 
-def export_image(path, image, mode):
+def _check_extension(path, mode):
     path = Path(path)
     ext = {'.tiff':'.tif', '.jpeg':'.jpg'}.get(path.suffix.lower(),path.suffix.lower())
     if mode not in FORMATS or ext != FORMATS[mode][1]:
         raise ValueError('Расширение файла не совпадает с выбранным форматом.')
+
+
+def encode_image(image, mode, quality=95):
+    """Return the actual encoded buffer for both size measurement and saving."""
+    ext = FORMATS[mode][1]
+    if mode == 'jpeg' and (type(quality) is not int or not 1 <= quality <= 100):
+        raise ValueError('Качество JPEG должно быть целым числом от 1 до 100.')
     if mode in ('jpeg','webp') and image.dtype != np.uint8:
         raise ValueError('Для 16 бит выбери PNG, TIFF или JPEG без потерь.')
     if mode == 'lossless':
@@ -120,7 +128,7 @@ def export_image(path, image, mode):
         params = {
             'png': [cv2.IMWRITE_PNG_COMPRESSION, 8],
             'tiff': [cv2.IMWRITE_TIFF_COMPRESSION, 8],  # Adobe Deflate
-            'jpeg': [cv2.IMWRITE_JPEG_QUALITY,100,cv2.IMWRITE_JPEG_OPTIMIZE,1,
+            'jpeg': [cv2.IMWRITE_JPEG_QUALITY,quality,cv2.IMWRITE_JPEG_OPTIMIZE,1,
                      cv2.IMWRITE_JPEG_SAMPLING_FACTOR,cv2.IMWRITE_JPEG_SAMPLING_FACTOR_444],
             'webp': [cv2.IMWRITE_WEBP_QUALITY,101],
         }
@@ -130,6 +138,12 @@ def export_image(path, image, mode):
         success, packed = cv2.imencode(ext,data,params[mode])
         if not success:
             raise IOError('Не удалось закодировать изображение.')
+    return packed
+
+
+def save_encoded(path, packed, mode):
+    _check_extension(path, mode)
+    path = Path(path)
     # Avoid truncated outputs on encoding errors or a full disk.
     temporary = tempfile.NamedTemporaryFile(dir=path.parent,delete=False)
     try:
@@ -138,6 +152,13 @@ def export_image(path, image, mode):
         os.replace(temporary.name,path)
     finally:
         Path(temporary.name).unlink(missing_ok=True)
+
+
+def export_image(path, image, mode, quality=95):
+    _check_extension(path, mode)
+    packed = encode_image(image, mode, quality)
+    save_encoded(path, packed, mode)
+    return len(packed)
 
 
 def save_lossless(path: str | Path, image: np.ndarray) -> None:
@@ -388,13 +409,16 @@ def recover_faded(image, strength):
 
 
 def adjust_photo(image: np.ndarray, grayscale: bool = False, contrast: float = 1.,
-                 brightness: float = 0., illumination: float = 0., fade: float = 0.) -> np.ndarray:
+                 brightness: float = 0., illumination: float = 0., fade: float = 0.,
+                 light: dict | None = None) -> np.ndarray:
     if grayscale and image.ndim == 3:
         image = cv2.cvtColor(image,cv2.COLOR_RGB2GRAY)
     if illumination:
         image = correct_illumination(image, illumination)
     if fade:
         image = recover_faded(image,fade)
+    if light:
+        image = light_tools.enhance(image, light)
     if contrast == 1. and brightness == 0:
         return image.copy()
     maxval = 65535. if image.dtype == np.uint16 else 255.
@@ -665,6 +689,13 @@ def load_project(path: str | Path) -> dict[str,Any]:
     obj = json.loads(path.read_text(encoding='utf-8'))
     if not isinstance(obj,dict) or obj.get('version') != 2:
         raise ValueError('Неизвестный формат проекта.')
+    light_tools.validate(obj.get('light',{}))
+    faces=obj.get('face_levels',[])
+    if (not isinstance(faces,list) or len(faces)>500 or any(
+            not isinstance(row,list) or len(row)!=3 or
+            not all(isinstance(n,(int,float)) and 0<=n<=bound for n,bound in zip(row,(1,1,100)))
+            for row in faces)):
+        raise ValueError('Неверные параметры восстановления лиц.')
     if len(obj.get('strokes',[]))>3000:
         raise ValueError('Слишком много ретуширующих штрихов.')
     for stroke in obj.get('strokes',[]):

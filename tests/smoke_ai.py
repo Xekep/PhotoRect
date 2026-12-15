@@ -12,6 +12,7 @@ import numpy as np
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import ai_pack
+import studio_ui
 from photo_cleaner import PhotoRectApp
 from photo_core import load_rgb,save_lossless,draw_strokes
 
@@ -20,6 +21,8 @@ def smoke():
     assert ai_pack.ready(), ai_pack.INSTALL_NOTE
     errors=[]
     messagebox.showerror=lambda *a,**kw:errors.append(a)
+    ui_temp=TemporaryDirectory()
+    studio_ui.PREFERENCE=Path(ui_temp.name)/'theme.txt'
     root=tk.Tk()
     root.geometry('1000x690')
     app=PhotoRectApp(root)
@@ -64,6 +67,7 @@ def smoke():
         assert result[155,220,0]>88
         app.view_repair('after')
         filedialog.asksaveasfilename=lambda **kw:str(out)
+        app.format_var.set(studio_ui.FORMATS['png'][0])
         app.save_image()
         wait()
         assert np.array_equal(load_rgb(out),result)
@@ -110,6 +114,7 @@ def smoke():
         assert np.array_equal(load_rgb(src),pixels)
         print('AI GUI OK • lasso, LaMa, split, export, healing, mask, cancel, SCUNet')
     root.destroy()
+    ui_temp.cleanup()
 
 
 if __name__=='__main__':

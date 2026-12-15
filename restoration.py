@@ -259,6 +259,21 @@ def colorize(image,report):
     return out
 
 
+def face_levels(faces, shape, settings):
+    # Match saved normalized positions after a full-resolution re-detection.
+    # A missing or ambiguous match must never transfer a correction to a bystander.
+    if not isinstance(settings,list):
+        return [int(settings)]*len(faces)
+    h,w=shape[:2]
+    levels=[0]*len(faces)
+    for u,v,amount in settings:
+        matches=[i for i,(x,y,fw,fh,*_) in enumerate(faces)
+                 if abs(x+fw*.5-u*w)<fw*.4 and abs(y+fh*.5-v*h)<fh*.4]
+        if len(matches)==1:
+            levels[matches[0]]=int(amount)
+    return levels
+
+
 def restore_faces(image,strength,report):
     from photo_core import display_rgb
     # FFHQ reference landmarks for aligned 512px GFPGAN crops.
@@ -266,12 +281,14 @@ def restore_faces(image,strength,report):
                           [201.26,371.41],[313.09,371.15]])
     patches=[]
     transforms=[]
-    for face in find_faces(image,report):
+    faces=find_faces(image,report)
+    for face,amount in zip(faces,face_levels(faces,image.shape,strength)):
+        if not amount:continue
         matrix,_=cv2.estimateAffinePartial2D(face[4:].reshape(5,2),reference,method=cv2.LMEDS)
         if matrix is None:continue
         patch=cv2.warpAffine(image,matrix,(512,512),borderMode=cv2.BORDER_REFLECT)
         patches.append(display_rgb(patch))
-        transforms.append(matrix)
+        transforms.append((matrix,amount))
     if not patches:
         raise ValueError('Лиц не найдено. Отключи восстановление лиц или уточни рамку.')
     restored=ai_pack.infer('gfpgan',np.stack(patches),report)
@@ -279,8 +296,8 @@ def restore_faces(image,strength,report):
     out=image.copy()
     matte=np.zeros((512,512),np.float32)
     cv2.ellipse(matte,(256,282),(155,190),0,0,360,1,-1)
-    matte=cv2.GaussianBlur(matte,(0,0),20)*np.clip(strength/100,0,1)
-    for patch,matrix in zip(restored,transforms):
+    matte=cv2.GaussianBlur(matte,(0,0),20)
+    for patch,(matrix,amount) in zip(restored,transforms):
         inv=cv2.invertAffineTransform(matrix)
         corners=cv2.transform(np.float32([[[0,0],[512,0],[512,512],[0,512]]]),inv)[0]
         left,top=np.maximum(0,np.floor(corners.min(axis=0)).astype(int))
@@ -288,7 +305,7 @@ def restore_faces(image,strength,report):
         if right<=left or bottom<=top:continue
         inv[:,2]-=[left,top]
         size=(right-left,bottom-top)
-        alpha=cv2.warpAffine(matte,inv,size)
+        alpha=cv2.warpAffine(matte,inv,size)*np.clip(amount/100,0,1)
         new=cv2.warpAffine(patch,inv,size)
         if image.ndim==2:new=cv2.cvtColor(new,cv2.COLOR_RGB2GRAY)
         else:alpha=alpha[:,:,None]

@@ -37,13 +37,14 @@ import studio_ui
 import retouch
 import ai_pack
 import restoration
+import light_tools
 from studio_ui import RED, ACCENT
 from photo_jobs import RenderPlan, read_source
 from border_detector import QuadProposal
 from scan_edges import review_print
 from edge_review import SideEditor
 from angle_hint import draw_angle, loupe_position
-from photo_core import FORMATS, export_image, output_size, rotate_result, rotate_point, result_viewport
+from photo_core import FORMATS, encode_image, export_image, save_encoded, output_size, rotate_result, rotate_point, result_viewport
 
 RATIOS = {
     'По контуру': None, '10×15 вертикально': 2/3, '10×15 горизонтально': 3/2,
@@ -114,6 +115,13 @@ class PhotoRectApp:
         self.brightness_var = tk.IntVar(value=0)
         self.illumination_var = tk.IntVar(value=0)
         self.fade_var = tk.IntVar(value=0)
+        self.light_vars = {key:tk.IntVar(value=0) for key in light_tools.CONTROLS}
+        self.light_strokes = []
+        self.light_brush = tk.BooleanVar(value=False)
+        self.light_radius = tk.IntVar(value=8)
+        self.light_amount = tk.IntVar(value=-20)
+        self.light_detail = tk.IntVar(value=45)
+        self.face_levels = []
         self.face_strength = tk.IntVar(value=0)
         self.colorize_var = tk.BooleanVar(value=False)
         self.upscale_var = tk.BooleanVar(value=False)
@@ -145,7 +153,14 @@ class PhotoRectApp:
         self._build()
         self.noise_var.trace_add('write',lambda *_:self._sync_noise_ui())
         self._sync_repair_ui()
-        self.format_var.trace_add("write",self._format_hint)
+        self._packed_export=None
+        self._pref_job=None
+        self._setting_format=False
+        self._configure_formats()
+        for var in (self.radius_var,self.custom_w,self.custom_h):
+            var.trace_add('write',lambda *_:self._clear_size())
+        self.format_var.trace_add('write',self._format_hint)
+        self.quality_var.trace_add('write',self._quality_changed)
         self._enable_drop()
         root.bind('<F6>',lambda e:self.toggle_result())
         root.bind('<Control-o>',lambda e:self.open_dialog())
@@ -194,6 +209,9 @@ class PhotoRectApp:
         if self.worker_busy:
             self.status_var.set('Дождись завершения операции перед закрытием.')
             return
+        if self._pref_job is not None:
+            self.root.after_cancel(self._pref_job)
+            self._persist_format()
         self.root.destroy()
 
     def _run(self, title, work, finish, cancellable=False):
@@ -260,12 +278,26 @@ class PhotoRectApp:
         threading.Thread(target=worker,daemon=True).start()
         self.root.after(30,poll)
 
+    def _light_data(self):
+        data={k:v.get() for k,v in self.light_vars.items() if v.get()}
+        if self.light_strokes:data['brush']=copy.deepcopy(self.light_strokes)
+        return data
+
+    def _load_light(self,data):
+        for k,var in self.light_vars.items():var.set(data.get(k,0))
+        self.light_strokes=copy.deepcopy(data.get('brush',[]))
+
+    def _tone(self):
+        tone=(self.gray_var.get(),self.contrast_var.get()/100,self.brightness_var.get(),
+              self.illumination_var.get()/100,self.fade_var.get()/100)
+        light=self._light_data()
+        return (*tone,light) if light else tone
+
     def _plan(self,export=False):
         mask=self.auto_mask_full if self.auto_mask_enabled else None
         if export and not self.approve_auto_var.get():mask=None
         glare=(self.glare_aligned,self.glare_mask) if self.glare_enabled else None
-        tone=(self.gray_var.get(),self.contrast_var.get()/100,self.brightness_var.get(),
-              self.illumination_var.get()/100,self.fade_var.get()/100)
+        tone=self._tone()
         return RenderPlan(self.src_full,self._full_quad(),self._full_curves(),self._ratio(),
                           tone,glare,copy.deepcopy(self.strokes),mask,
                           retouch.METHODS[self.method_var.get()],self.radius_var.get(),
@@ -332,12 +364,15 @@ class PhotoRectApp:
         self._left_key=None
         if self.expanded:self.toggle_result()
         self.src_full=src
+        self._configure_formats()
         self.src_work=small
         self.source_path=str(Path(path).resolve())
         self.result_turns={}
         self.legacy_rotation=0
         self.noise_level=0
         self.fade_var.set(0)
+        self._load_light({})
+        self.light_brush.set(False)
         self.face_strength.set(0)
         self.colorize_var.set(False)
         self.upscale_var.set(False)
@@ -392,6 +427,7 @@ class PhotoRectApp:
                     ratio=self.ratio_var.get(),custom_w=self.custom_w.get(),custom_h=self.custom_h.get(),
                     gray=self.gray_var.get(),contrast=self.contrast_var.get(),brightness=self.brightness_var.get(),
                     illumination=self.illumination_var.get(),fade=self.fade_var.get(),
+                    light=self._light_data(),face_levels=self.face_levels,face_strength=self.face_strength.get(),
                     auto=self.auto_mask_enabled,approved_auto=self.approve_auto_var.get(),
                     sensitivity=self.sensitivity_var.get(),noise=self.noise_level,
                     method=self.method_var.get(),radius=self.radius_var.get(),
@@ -401,6 +437,7 @@ class PhotoRectApp:
                     glare_mask=self.glare_mask,glare_second_path=self.glare_second_path)
 
     def _remember(self,keep_sides=False,snapshot=None):
+        self._clear_size()
         if self.side_editor and not keep_sides:self.side_editor.leave()
         if self.src_full is not None:
             self.undo_stack.append(self._snapshot() if snapshot is None else snapshot)
@@ -441,6 +478,9 @@ class PhotoRectApp:
         self.sensitivity_var.set(state['sensitivity']);self.method_var.set(state['method'])
         self.radius_var.set(state['radius'])
         self._invalidate_geometry()
+        self._load_light(state['light'])
+        self._set_face_levels(state['face_levels'])
+        self.face_strength.set(state['face_strength'])
         self.auto_mask_full=state.get('auto_mask')
         self.auto_mask_enabled=bool(state['auto'] and self.auto_mask_full is not None)
         self.approve_auto_var.set(bool(state.get('approved_auto',False)))
@@ -458,6 +498,8 @@ class PhotoRectApp:
         self.status_var.set('Последнее изменение отменено.')
 
     def _invalidate_geometry(self):
+        self._clear_size()
+        self._set_face_levels([])
         self.filtered=None
         self.glare_var.set(False)
         self.full_rect=self.full_base=self.full_repaired=self.preview_repaired=None
@@ -468,6 +510,7 @@ class PhotoRectApp:
         self.glare_enabled=False;self.glare_aligned=None;self.glare_mask=None
 
     def _invalidate_tone(self):
+        self._clear_size()
         self.filtered=self.full_base=self.full_repaired=self.preview_repaired=None
         # Tone adjustments do not move an approved repair.
         if self.auto_mask_enabled and self.approve_auto_var.get():return
@@ -479,9 +522,10 @@ class PhotoRectApp:
     def _recompute_preview(self):
         if self.src_work is None:return
         try:
-            self.corrected_preview=rectify(self.src_work,self.quad,self._ratio(),width_limit=1600,curves=self.curves)
-            self.working_preview=adjust_photo(self.corrected_preview,self.gray_var.get(),
-                self.contrast_var.get()/100,self.brightness_var.get(),self.illumination_var.get()/100,self.fade_var.get()/100)
+            tone=self._tone()
+            limit=1152 if len(tone)>5 else 1600
+            self.corrected_preview=rectify(self.src_work,self.quad,self._ratio(),width_limit=limit,curves=self.curves)
+            self.working_preview=adjust_photo(self.corrected_preview,*tone)
             self._draw_both()
         except Exception as exc:
             self.status_var.set(f'Ошибка геометрии или пропорций: {exc}')
@@ -499,6 +543,30 @@ class PhotoRectApp:
         self._remember(snapshot=previous)
         self._tone_changed()
 
+    def _set_light_controls(self,values):
+        if self.worker_busy or self.src_full is None:return
+        self._remember()
+        for key,var in self.light_vars.items():var.set(values.get(key,0))
+        self._tone_changed()
+        self.status_var.set('Свет обновлён. Правки войдут в экспорт. Ctrl+Z отменяет изменение.')
+
+    def light_preset_apply(self):
+        self._set_light_controls(dict(clahe=38,retinex=28,shadows=12,highlights=-24))
+
+    def reset_light(self):
+        self._set_light_controls({})
+
+    def toggle_light_brush(self):
+        if self.light_brush.get():
+            self.view_repair('mask')
+            self.status_var.set('Кисть света активна. Проведи по фото или щёлкни один раз. ПКМ стирает коррекцию.')
+
+    def clear_light_brush(self):
+        if self.worker_busy or not self.light_strokes:return
+        self._remember()
+        self.light_strokes=[]
+        self._tone_changed()
+
     def _tone_slider(self,*args):
         if self.src_full is None or self.worker_busy:return
         self._invalidate_tone()
@@ -514,6 +582,7 @@ class PhotoRectApp:
         self._invalidate_tone();self._recompute_preview()
 
     def _repair_changed(self):
+        self._clear_size()
         if self.method_var.get()=='LaMa • ИИ' and not ai_pack.ready():
             self.method_var.set('Telea')
             messagebox.showinfo('LaMa',ai_pack.INSTALL_NOTE,parent=self.root)
@@ -534,6 +603,7 @@ class PhotoRectApp:
         self.manual_active=False
         self.manual_points=[]
         self.scan_strokes={}
+        self.light_strokes=[]
         self.edge_cycles={}
         self.result_turns={}
         self.border_candidates=candidates
@@ -674,11 +744,11 @@ class PhotoRectApp:
         self._remember()
         if self._is_scan():
             self.border_candidates=self._scan_frames()
-            self.scan_strokes={**self.scan_strokes,self.candidate_index:self.strokes}
+            self.scan_strokes={**self.scan_strokes,self.candidate_index:(self.strokes,self.light_strokes)}
             self.noise_level=0
             self.compare=False
             self.show_repair_var.set(False)
-            self.strokes=copy.deepcopy(self.scan_strokes.get(index,[]))
+            self.strokes,self.light_strokes=copy.deepcopy(self.scan_strokes.get(index,([],[])))
             self.clone_anchor=None
             self.zoom_center=[.5,.5]
         self.candidate_index=index
@@ -717,6 +787,7 @@ class PhotoRectApp:
             self.border_candidates=[]
             self.result_turns={}
             self.strokes=[]
+            self.light_strokes=[]
         self.quad=np.float32([[0,0],[w-1,0],[w-1,h-1],[0,h-1]])
         self.curves=None
         self.manual_active=False
@@ -746,6 +817,7 @@ class PhotoRectApp:
     def rotate(self,k):
         if self.src_full is None or self.worker_busy:return
         self._remember()
+        self._set_face_levels([])
         self.result_turns[self._cycle_key()]=(self.rotate_count+k)%4
         self.zoom_center=rotate_point(self.zoom_center,k)
         self._draw_right()
@@ -1074,6 +1146,7 @@ class PhotoRectApp:
 
     def _sync_actions(self):
         loaded=self.src_full is not None
+        self.light_toggle.state(['!disabled' if loaded else 'disabled'])
         state=(loaded,bool(self.undo_stack),bool(self.side_editor),self.manual_active,len(self.border_candidates)>1)
         if getattr(self,'_actions_state',None)==state:return
         self._actions_state=state
@@ -1151,6 +1224,7 @@ class PhotoRectApp:
         if not ai_pack.ready():
             messagebox.showinfo('LaMa',ai_pack.INSTALL_NOTE,parent=self.root)
             return
+        self._clear_size()
         self.tool_var.set('Лассо')
         self.method_var.set('LaMa • ИИ')
         self.full_repaired=self.preview_repaired=None
@@ -1160,7 +1234,9 @@ class PhotoRectApp:
     def view_repair(self,mode):
         if self.worker_busy:return
         self.compare=mode=='compare'
-        if self.compare:self.status_var.set('Слева — до ретуши, справа — после. Тащи разделитель мышью.')
+        if self.compare:
+            stage='коррекции света' if self.tool_page.get()=='Свет' else 'ретуши'
+            self.status_var.set(f'Слева — до {stage}, справа — после. Тащи разделитель мышью.')
         self.show_mask_var.set(mode=='mask')
         self.show_repair_var.set(mode in ('after','compare'))
         self._draw_right()
@@ -1206,6 +1282,7 @@ class PhotoRectApp:
 
     def _draw_right(self):
         self._sync_repair_ui()
+        self.remove_light.state(['!disabled' if self.light_strokes else 'disabled'])
         c=self.right_canvas;c.delete('all')
         if self.working_preview is None:
             self.right_mapping=None
@@ -1219,7 +1296,8 @@ class PhotoRectApp:
                 if self.compare:
                     arr=arr.copy()
                     cut=round(arr.shape[1]*self.divider)
-                    before=rotate_result(display_rgb(self.working_preview),self.rotate_count)
+                    original=self.corrected_preview if self.tool_page.get()=='Свет' else self.working_preview
+                    before=rotate_result(display_rgb(original),self.rotate_count)
                     arr[:,:cut]=before[:,:cut]
                 self._fit_canvas(c,arr,'right')
             else:
@@ -1252,7 +1330,8 @@ class PhotoRectApp:
                 if self.compare:
                     cut=round(tw*self.divider)
                     crop=crop.copy()
-                    before=display_rgb(rotate_result(base[y:y+rh,x:x+rw],self.rotate_count))
+                    original=self.full_rect if self.tool_page.get()=='Свет' and self.full_rect is not None else base
+                    before=display_rgb(rotate_result(original[y:y+rh,x:x+rw],self.rotate_count))
                     crop[:,:cut]=before[:,:cut]
                 dw,dh=tw*zoom,th*zoom
                 out=ImageTk.PhotoImage(Image.fromarray(crop).resize((dw,dh),Image.Resampling.NEAREST),master=self.root)
@@ -1297,6 +1376,7 @@ class PhotoRectApp:
         self._draw_right()
 
     def _set_source(self,e):
+        if self.tool_page.get()=='Свет':return 'break'
         if self.right_mapping is None or self.worker_busy:return
         p=self._normalized(self.right_mapping,e.x,e.y)
         if p is None:return
@@ -1314,7 +1394,10 @@ class PhotoRectApp:
         if self._normalized(self.right_mapping,e.x,e.y) is None:return
         _,_,scale,_,_,w,h=self.right_mapping
         radius=max(2,round(self.brush_size.get()*scale*min(w,h)/min(self._full_size())))
-        if self.tool_var.get()=='Лассо':radius=3
+        if self.tool_page.get()=='Свет':
+            if not self.light_brush.get():return
+            radius=max(2,round(self.light_radius.get()*.01*scale*min(w,h)))
+        elif self.tool_var.get()=='Лассо':radius=3
         for r,color in ((radius+1,'#171717'),(radius,'white')):
             c.create_oval(e.x-r,e.y-r,e.x+r,e.y+r,outline=color,tags='brush')
 
@@ -1331,6 +1414,18 @@ class PhotoRectApp:
         if self.working_preview is None or self.right_mapping is None:return
         p=self._normalized(self.right_mapping,e.x,e.y)
         if p is None:return
+        if self.tool_page.get()=='Свет':
+            if not self.light_brush.get():
+                self.status_var.set('Для точечной коррекции включи «Кисть света».')
+                return
+            if e.num!=1 and not self.light_strokes:return
+            self._remember()
+            self.light_strokes.append(dict(points=[p],radius=self.light_radius.get()*.01,
+                light=self.light_amount.get(),detail=self.light_detail.get(),erase=e.num!=1))
+            self.painting=True
+            self.paint_kind='light'
+            self._brush_cursor(e)
+            return
         if e.state&0x0001 and e.num==1:return self._set_source(e)
         kind={'Штамп':'clone','Лечение':'heal','Лассо':'lasso','Ластик':'erase'}.get(self.tool_var.get(),'paint')
         if e.num!=1:kind='erase'
@@ -1352,14 +1447,15 @@ class PhotoRectApp:
 
     def _paint_move(self,e):
         if self.sliding:return self._slide(e)
-        if not self.painting or not self.strokes or self.right_mapping is None:return
+        layer=self.light_strokes if self.paint_kind=='light' else self.strokes
+        if not self.painting or not layer or self.right_mapping is None:return
         p=self._normalized(self.right_mapping,e.x,e.y)
         if p is None:return
-        last=self.strokes[-1]['points'][-1]
+        last=layer[-1]['points'][-1]
         if np.linalg.norm((np.asarray(last)-p)*self._full_size())<.5:return
-        self.strokes[-1]['points'].append(p)
+        layer[-1]['points'].append(p)
         self.full_repaired=self.preview_repaired=None
-        if self.paint_kind in ('clone','heal','lasso'):
+        if self.paint_kind in ('clone','heal','lasso','light'):
             x0,y0,s,ox,oy,w,h=self.right_mapping
             lx,ly=rotate_point(last,self.rotate_count)
             self.right_canvas.create_line(x0+(lx*(w-1)-ox)*s,y0+(ly*(h-1)-oy)*s,
@@ -1372,6 +1468,10 @@ class PhotoRectApp:
         self.sliding=False
         if self.painting:
             self.painting=False
+            if self.paint_kind=='light':
+                self.status_var.set('Кисть света применена. Ctrl+Z отменит мазок.')
+                self._tone_changed()
+                return
             if self.paint_kind=='lasso' and len(self.strokes[-1]['points'])<3:
                 self.strokes.pop()
                 self.undo_stack.pop()
@@ -1549,7 +1649,8 @@ class PhotoRectApp:
             'custom_w':self.custom_w.get(),'custom_h':self.custom_h.get(),
             'gray':self.gray_var.get(),'contrast':self.contrast_var.get(),
             'brightness':self.brightness_var.get(),'illumination':self.illumination_var.get(),
-            'fade':self.fade_var.get(),
+            'fade':self.fade_var.get(),'light':self._light_data(),
+            'face_levels':self.face_levels,'face_strength':self.face_strength.get(),
             'auto':self.auto_mask_enabled,'auto_approved':self.approve_auto_var.get(),
             'sensitivity':self.sensitivity_var.get(),'noise':self.noise_level,
             'show_repair':self.show_repair_var.get(),
@@ -1619,6 +1720,7 @@ class PhotoRectApp:
             self.brightness_var.set(data.get('brightness',0))
             self.illumination_var.set(data.get('illumination',0))
             self.fade_var.set(data.get('fade',0))
+            self._load_light(data.get('light',{}))
             self.sensitivity_var.set(data.get('sensitivity',50))
             self.noise_level=int(np.clip(data.get('noise',0),0,100))
             self.noise_var.set(self.noise_level or 35)
@@ -1627,7 +1729,10 @@ class PhotoRectApp:
             self.radius_var.set(data.get('inpaint_radius',2.2))
             self.strokes=data.get('strokes',[])
             self.project_path=str(path)
-            self._invalidate_geometry();self._recompute_preview()
+            self._invalidate_geometry()
+            self.face_strength.set(int(np.clip(data.get('face_strength',0),0,100)))
+            self._set_face_levels(data.get('face_levels',[]))
+            self._recompute_preview()
             if mask is not None and mask.shape==self._full_size()[::-1]:
                 self.auto_mask_full=mask
                 self.auto_mask_enabled=True
@@ -1642,16 +1747,73 @@ class PhotoRectApp:
                 self.status_var.set('Проект открыт. При необходимости добавь второй кадр для бликов заново.')
         self._run('Чтение проекта',lambda report:load_project(path),read)
 
+    def _clear_size(self):
+        if self._packed_export is not None:
+            self._packed_export=None
+            self.size_button.configure(text='Размер')
+
+    def _configure_formats(self):
+        # A temporary PNG fallback for a 16-bit scan must not change the user's preference.
+        self._setting_format=True
+        try:
+            mode=self.preferred_mode
+            quality=self.quality_var.get()
+            high_depth=self.src_full is not None and self.src_full.dtype==np.uint16
+            values=[]
+            if not high_depth:
+                presets=sorted(set((*studio_ui.JPEG_PRESETS,quality)))
+                values=[studio_ui.format_title('jpeg',q) for q in presets]
+            elif mode in ('webp','jpeg'):
+                mode='png'
+            values.extend(label for name,(label,_) in FORMATS.items()
+                          if name!='jpeg' and not (high_depth and name=='webp'))
+            self.format_box.configure(values=values)
+            self.format_var.set(studio_ui.format_title(mode,quality))
+            if mode=='jpeg':
+                self.quality_scale.pack(side='right',before=self.format_box,padx=(6,0))
+            else:
+                self.quality_scale.pack_forget()
+            self._clear_size()
+        finally:
+            self._setting_format=False
+
+    def _persist_format(self):
+        self._pref_job=None
+        try:
+            studio_ui.remember_export(self.preferred_mode,self.quality_var.get())
+        except OSError:
+            self.status_var.set('Настройки экспорта действуют до закрытия программы.')
+
+    def _quality_changed(self,*args):
+        if not self._setting_format:
+            self.format_var.set(studio_ui.format_title('jpeg',self.quality_var.get()))
+
     def _format_hint(self,*args):
-        if self.format_var.get()==FORMATS['lossless'][0]:
+        if self._setting_format:return
+        label=self.format_var.get()
+        self._setting_format=True
+        try:
+            if label.startswith('JPEG ') and label[5:].isdigit():
+                self.preferred_mode='jpeg'
+                self.quality_var.set(int(label[5:]))
+            else:
+                self.preferred_mode=next(k for k,v in FORMATS.items() if v[0]==label)
+        finally:
+            self._setting_format=False
+        self._configure_formats()
+        if self._pref_job is not None:self.root.after_cancel(self._pref_job)
+        self._pref_job=self.root.after(300,self._persist_format)
+        if self.preferred_mode=='lossless':
             self.status_var.set('JPEG SOF3 сохраняет все пиксели. Некоторые просмотрщики его не открывают.')
-        elif self.format_var.get()==FORMATS['jpeg'][0]:
-            self.status_var.set('Обычный JPEG с качеством 100 совместим с большинством программ. Есть потери.')
+        elif self.preferred_mode=='jpeg':
+            self.status_var.set(f'{self.format_var.get()}  •  4:4:4  •  сжатие с потерями. Нажми «Размер» для расчёта.')
         else:
-            self.status_var.set('Формат без потерь • '+self.format_var.get())
+            self.status_var.set(self.format_var.get())
 
     def _format(self):
-        mode=next(key for key,value in FORMATS.items() if value[0]==self.format_var.get())
+        label=self.format_var.get()
+        mode='jpeg' if label==studio_ui.format_title('jpeg',self.quality_var.get()) else next(
+            k for k,v in FORMATS.items() if v[0]==label)
         if mode in ('jpeg','webp') and self.src_full.dtype==np.uint16:
             raise ValueError('Для 16 бит выбери PNG, TIFF или JPEG без потерь.')
         return mode,FORMATS[mode][1]
@@ -1667,9 +1829,48 @@ class PhotoRectApp:
         self._tone_changed()
         self.status_var.set('Восстановлен диапазон яркости. Настрой силу ползунком или нажми Ctrl+Z.')
 
+    def _set_face_levels(self,levels):
+        if self.face_levels and not levels:self.face_strength.set(0)
+        self.face_levels=levels
+        self.face_scale.configure(state='disabled' if levels else 'normal')
+        count=sum(bool(row[2]) for row in levels)
+        self.face_button.configure(text=f'Выбрано лиц  {count} из {len(levels)}' if levels else 'Выбрать лица')
+
+    def choose_faces(self):
+        if self.worker_busy or self.src_full is None:return
+        if not ai_pack.ready():
+            messagebox.showinfo('Лица',ai_pack.INSTALL_NOTE,parent=self.root)
+            return
+        turns=self.rotate_count
+        plan=self._plan(export=True)
+        settings=self.face_levels or self.face_strength.get()
+        def detect(report):
+            image=rotate_result(plan.adjusted(report),turns)
+            faces=sorted(restoration.find_faces(image,report),key=lambda face:face[0])
+            h,w=image.shape[:2]
+            levels=restoration.face_levels(faces,image.shape,settings)
+            items=[]
+            for face,amount in zip(faces,levels):
+                x,y,fw,fh=face[:4]
+                u,v=x+fw*.5,y+fh*.5
+                radius=max(fw,fh)*.72
+                crop=image[max(0,int(v-radius)):min(h,int(v+radius)),
+                           max(0,int(u-radius)):min(w,int(u+radius))]
+                if crop.size:
+                    thumb=cv2.resize(display_rgb(crop),(86,86),interpolation=cv2.INTER_AREA)
+                    items.append((float(np.clip(u/w,0,1)),float(np.clip(v/h,0,1)),thumb,amount))
+            return items
+        def show(items):
+            if not items:
+                self.status_var.set('Лица не найдены. Проверь ориентацию и рамку.')
+                return
+            studio_ui.face_dialog(self,items)
+        self._run('Поиск лиц',detect,show,True)
+
     def finish_copy(self):
         if self.worker_busy or self.src_full is None:return
-        strength=self.face_strength.get()
+        strength=self.face_levels or self.face_strength.get()
+        if self.face_levels and not any(row[2] for row in self.face_levels):strength=0
         color=self.colorize_var.get()
         upscale=self.upscale_var.get()
         choices={'gfpgan':strength,'ddcolor':color,'realesrgan':upscale}
@@ -1707,53 +1908,70 @@ class PhotoRectApp:
             view.image=photo
             view.pack()
             def save():
-                try:
-                    mode,ext=self._format()
-                    path=filedialog.asksaveasfilename(parent=dialog,defaultextension=ext,
-                        initialfile=Path(self.source_path).stem+'_AI'+ext,
-                        filetypes=[(FORMATS[mode][0],'*'+ext)])
-                    if not path:return
-                    if Path(path).resolve()==Path(self.source_path).resolve():
-                        raise ValueError('Нельзя перезаписывать исходный файл.')
-                except Exception as exc:
-                    messagebox.showerror('Сохранение',str(exc),parent=dialog)
-                    return
+                mode,_=self._format()
+                quality=self.quality_var.get()
+                name=Path(self.source_path).stem+'_AI'
                 dialog.destroy()
-                self._run('Сохранение ИИ-копии',lambda report:export_image(path,image,mode),
-                          lambda _:self.status_var.set(f'Сохранено • {w} × {h} • {path}'))
+                self._run('Подготовка ИИ-копии',lambda report:encode_image(image,mode,quality),
+                          lambda packed:self._offer_export(name,mode,quality,packed,(h,w)))
             ttk.Button(footer,text='Закрыть',style='Quiet.TButton',command=dialog.destroy).pack(side='left')
             ttk.Button(footer,text='Сохранить копию',style='Flat.TButton',command=save).pack(side='right')
         self._run('ИИ-копия',work,finish,True)
 
-    def save_image(self,archive=False):
+    def _offer_export(self,name,mode,quality,packed,shape):
+        h,w=shape
+        ext=FORMATS[mode][1]
+        pattern={'.jpg':'*.jpg *.jpeg','.tif':'*.tif *.tiff'}.get(ext,'*'+ext)
+        label=studio_ui.format_title(mode,quality)
+        details=f'{label}  •  {w} × {h}  •  {studio_ui.size_text(len(packed))}'
+        self.status_var.set(details)
+        path=filedialog.asksaveasfilename(parent=self.root,title='Сохранить  •  '+details,
+              defaultextension=ext,initialfile=name+ext,filetypes=[(label,pattern)])
+        if not path:return
+        if Path(path).resolve()==Path(self.source_path).resolve():
+            messagebox.showerror('Экспорт','Нельзя перезаписывать исходный файл.',parent=self.root)
+            return
+        def finish(_):
+            self._clear_size()
+            self.status_var.set(f'Сохранено  •  {details}  •  {Path(path).name}')
+        self._run('Запись файла',lambda report:save_encoded(path,packed,mode),finish)
+
+    def save_image(self,archive=False,measure=False):
         if self.src_full is None or self.worker_busy:return
         try:
-            mode,ext=self._format()
+            mode,_=self._format()
+            quality=self.quality_var.get()
             plan=self._plan(export=True)
             cached=self.full_repaired if not self.auto_mask_enabled or self.approve_auto_var.get() else None
             turns=self.rotate_count
             number=f'_{self.candidate_index+1:02d}' if self._is_scan() else ''
             name=Path(self.source_path).stem+number+('_архивный' if archive else '_восстановлено')
             if mode=='lossless':name+='_lossless'
-            pattern={'.jpg':'*.jpg *.jpeg','.tif':'*.tif *.tiff'}.get(ext,'*'+ext)
-            path=filedialog.asksaveasfilename(parent=self.root,title=FORMATS[mode][0],
-                  defaultextension=ext,initialfile=name+ext,filetypes=[(FORMATS[mode][0],pattern)])
-            if not path:return
-            if Path(path).resolve()==Path(self.source_path).resolve():
-                raise ValueError('Нельзя перезаписывать исходный файл.')
         except Exception as exc:
             messagebox.showerror('Экспорт',str(exc),parent=self.root)
             return
         def work(report):
             image=plan.geometry(report) if archive else (cached if cached is not None else plan.repaired(report))
             image=rotate_result(image,turns)
-            report('Запись • '+FORMATS[mode][0]+'…')
-            export_image(path,image,mode)
-            return image.shape[:2]
-        def finish(size):
-            h,w=size
-            self.status_var.set(f'Сохранено • {w} × {h} • {FORMATS[mode][0]} • {Path(path).name}')
-        self._run('Экспорт',work,finish,not archive and (plan.noise>0 or plan.method=='lama'))
+            report('Сжатие • '+studio_ui.format_title(mode,quality)+'…')
+            packed=encode_image(image,mode,quality)
+            report('Размер • '+studio_ui.size_text(len(packed)))
+            return packed,image.shape[:2]
+        def finish(result):
+            packed,(h,w)=result
+            if measure:
+                self._packed_export=result
+                size=studio_ui.size_text(len(packed))
+                self.size_button.configure(text=size)
+                count=f'{len(packed):,}'.replace(',', ' ')
+                self.status_var.set(f'{studio_ui.format_title(mode,quality)}  •  {w} × {h}  •  {size}  •  {count} байт')
+                return
+            self._offer_export(name,mode,quality,packed,(h,w))
+        if not archive and self._packed_export is not None:
+            finish(self._packed_export)
+            return
+        self._run('Расчёт размера' if measure else 'Подготовка экспорта',work,finish,
+                  not archive and (plan.noise>0 or plan.method=='lama'))
 
     def save_scan(self):
         if self.worker_busy or not self._is_scan():return
@@ -1762,6 +1980,7 @@ class PhotoRectApp:
         except ValueError as exc:
             messagebox.showerror('Экспорт',str(exc),parent=self.root)
             return
+        quality=self.quality_var.get()
         n=len(self.border_candidates)
         folder=filedialog.askdirectory(parent=self.root,title=f'Сохранить {n} фото без ретуши и тоновых настроек')
         if not folder:return
@@ -1773,6 +1992,7 @@ class PhotoRectApp:
                 for i,item in enumerate(self._scan_frames())]
         stem=Path(self.source_path).stem
         def work(report):
+            total=0
             for i,(q,curves,turns) in enumerate(frames,1):
                 report(f'Выравнивание и запись фото {i} из {n}…')
                 path=Path(folder)/f'{stem}_{i:02d}{ext}'
@@ -1780,9 +2000,10 @@ class PhotoRectApp:
                 while path.exists():
                     suffix+=1
                     path=Path(folder)/f'{stem}_{i:02d}_{suffix}{ext}'
-                export_image(path,rotate_result(rectify(src,q,curves=curves),turns),mode)
-        def finish(_):
-            self.status_var.set(f'Сохранено {n} фото без ретуши • {folder}')
+                total+=export_image(path,rotate_result(rectify(src,q,curves=curves),turns),mode,quality)
+            return total
+        def finish(total):
+            self.status_var.set(f'Сохранено {n} фото без ретуши • {studio_ui.size_text(total)} • {folder}')
         self._run('Экспорт скана',work,finish)
 
 

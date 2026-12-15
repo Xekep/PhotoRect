@@ -45,11 +45,39 @@ with tempfile.TemporaryDirectory() as tmp:
     root.geometry('1000x690')
     root.update_idletasks();root.update()
     assert app.undo_button.instate(['disabled']) and app.export_button.instate(['disabled'])
+    assert app.format_var.get()=='JPEG 95' and app.quality_scale.winfo_ismapped()
+    assert app.size_button.instate(['disabled'])
+    for quality in (92,95,98,100):
+        app.format_var.set(f'JPEG {quality}')
+        assert app.quality_var.get()==quality
+    app.quality_scale.set(93)
+    root.update()
+    assert app.format_var.get()=='JPEG 93'
+    sixteen=photo.astype(np.uint16)*257
+    app._install_source(path,sixteen,sixteen)
+    root.update()
+    assert app._format()[0]=='png' and not app.quality_scale.winfo_ismapped()
     app.load_photo(str(path))
     wait()
     root.update_idletasks();root.update()
     assert app.border_candidates
     assert app.export_button.instate(['!disabled']) and app.undo_button.instate(['disabled'])
+    assert app.format_var.get()=='JPEG 93'
+    app.size_button.invoke()
+    wait()
+    assert app._packed_export is not None and app.size_button['text'].endswith('Б')
+    app.quality_var.set(92)
+    assert app._packed_export is None and app.size_button['text']=='Размер'
+    app.size_button.invoke()
+    wait()
+    encoded=bytes(app._packed_export[0])
+    from tkinter import filedialog
+    from unittest.mock import patch
+    with patch.object(filedialog,'asksaveasfilename',return_value=str(Path(tmp)/'test.jpeg')) as dialog:
+        app.export_button.invoke()
+        wait()
+        assert studio_ui.size_text(len(encoded)) in dialog.call_args.kwargs['title']
+        assert (Path(tmp)/'test.jpeg').read_bytes()==encoded
     normal_width=app.right_canvas.winfo_width()
     for tab in app.tabs.values():
         tab.invoke()
@@ -75,6 +103,31 @@ with tempfile.TemporaryDirectory() as tmp:
     assert app.right_canvas.winfo_width()==normal_width
     app.view_buttons['mask'].invoke()
     app._draw_both()
+    # Local light is separate from the repair mask and uses normalized photo coordinates.
+    app.tabs['Свет'].invoke()
+    root.update()
+    app.light_preset.invoke()
+    assert app.light_vars['clahe'].get()>0
+    app.light_toggle.invoke()
+    x0,y0,s,ox,oy,w,h=app.right_mapping
+    e=SimpleNamespace(x=round(x0+w*s*.3),y=round(y0+h*s*.45),num=1,state=0)
+    app._paint_start(e)
+    app._paint_finish(e)
+    assert not app.strokes and len(app.light_strokes)==1
+    assert app.remove_light.instate(['!disabled'])
+    assert app._plan(True).tone[-1]['brush']==app.light_strokes
+    data=app._project_data(path.with_suffix('.json'))
+    assert data['light']['brush']==app.light_strokes
+    app.remove_light.invoke()
+    assert not app.light_strokes
+    app.undo()
+    assert len(app.light_strokes)==1
+    app.undo()
+    app.undo()
+    assert not app.light_strokes and not app._light_data()
+    app.light_toggle.invoke()
+    app.tabs['Обработка'].invoke()
+    root.update()
     # A drag is a single history entry, even if the preview refreshed mid-drag.
     brightness=app.sliders[1]
     brightness.event_generate('<ButtonPress-1>',x=brightness.winfo_width()//2,y=5)
