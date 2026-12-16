@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import light_tools
+from monochrome import MonoSettings, convert_color
 import os
 import tempfile
 import struct
@@ -408,11 +409,11 @@ def recover_faded(image, strength):
     return out
 
 
-def adjust_photo(image: np.ndarray, grayscale: bool = False, contrast: float = 1.,
+def adjust_photo(image: np.ndarray, grayscale: bool | str | MonoSettings = False, contrast: float = 1.,
                  brightness: float = 0., illumination: float = 0., fade: float = 0.,
                  light: dict | None = None) -> np.ndarray:
-    if grayscale and image.ndim == 3:
-        image = cv2.cvtColor(image,cv2.COLOR_RGB2GRAY)
+    if grayscale:
+        image = convert_color(image, 'neutral' if grayscale is True else grayscale)
     if illumination:
         image = correct_illumination(image, illumination)
     if fade:
@@ -689,6 +690,7 @@ def load_project(path: str | Path) -> dict[str,Any]:
     obj = json.loads(path.read_text(encoding='utf-8'))
     if not isinstance(obj,dict) or obj.get('version') != 2:
         raise ValueError('Неизвестный формат проекта.')
+    MonoSettings.from_project(obj)
     light_tools.validate(obj.get('light',{}))
     faces=obj.get('face_levels',[])
     if (not isinstance(faces,list) or len(faces)>500 or any(

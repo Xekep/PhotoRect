@@ -38,6 +38,7 @@ import retouch
 import ai_pack
 import restoration
 import light_tools
+from monochrome import BANDS, COLOR_MODES, MonoSettings, convert_color
 from studio_ui import RED, ACCENT
 from photo_jobs import RenderPlan, read_source
 from border_detector import QuadProposal
@@ -77,6 +78,7 @@ class PhotoRectApp:
         self.manual_active = False
         self.manual_points = []
         self.corrected_preview = None
+        self._preview_limit = None
         self.working_preview = None
         self.full_rect = None
         self.full_base = None
@@ -110,7 +112,10 @@ class PhotoRectApp:
         self.ratio_var = tk.StringVar(value='По контуру')
         self.custom_w = tk.StringVar(value='10')
         self.custom_h = tk.StringVar(value='15')
-        self.gray_var = tk.BooleanVar(value=False)
+        self.color_mode = 'color'
+        self.color_label = tk.StringVar(value=COLOR_MODES[self.color_mode])
+        self.bw_strength = tk.IntVar(value=100)
+        self.bw_mix = [tk.IntVar(value=0) for _ in BANDS]
         self.contrast_var = tk.IntVar(value=100)
         self.brightness_var = tk.IntVar(value=0)
         self.illumination_var = tk.IntVar(value=0)
@@ -151,6 +156,7 @@ class PhotoRectApp:
         self.status_var = tk.StringVar(value='Открыть фото   Ctrl+O       Экспорт   Ctrl+S       Отменить   Ctrl+Z')
 
         self._build()
+        self._set_color_mode('color')
         self.noise_var.trace_add('write',lambda *_:self._sync_noise_ui())
         self._sync_repair_ui()
         self._packed_export=None
@@ -287,8 +293,17 @@ class PhotoRectApp:
         for k,var in self.light_vars.items():var.set(data.get(k,0))
         self.light_strokes=copy.deepcopy(data.get('brush',[]))
 
+    def _mono_settings(self):
+        return MonoSettings(self.color_mode,self.bw_strength.get(),tuple(v.get() for v in self.bw_mix))
+
+    def _load_mono(self,settings):
+        self.bw_strength.set(settings.strength)
+        for var,value in zip(self.bw_mix,settings.mix):var.set(value)
+        self._set_color_mode(settings.mode)
+
     def _tone(self):
-        tone=(self.gray_var.get(),self.contrast_var.get()/100,self.brightness_var.get(),
+        bw=self._mono_settings() if self.color_mode!='color' else False
+        tone=(bw,self.contrast_var.get()/100,self.brightness_var.get(),
               self.illumination_var.get()/100,self.fade_var.get()/100)
         light=self._light_data()
         return (*tone,light) if light else tone
@@ -364,6 +379,7 @@ class PhotoRectApp:
         self._left_key=None
         if self.expanded:self.toggle_result()
         self.src_full=src
+        self._load_mono(MonoSettings('color'))
         self._configure_formats()
         self.src_work=small
         self.source_path=str(Path(path).resolve())
@@ -425,7 +441,7 @@ class PhotoRectApp:
                     curves=self.curves.tolist() if self.curves is not None else None,
                     strokes=copy.deepcopy(self.strokes),
                     ratio=self.ratio_var.get(),custom_w=self.custom_w.get(),custom_h=self.custom_h.get(),
-                    gray=self.gray_var.get(),contrast=self.contrast_var.get(),brightness=self.brightness_var.get(),
+                    mono=self._mono_settings(),colorize=self.colorize_var.get(),contrast=self.contrast_var.get(),brightness=self.brightness_var.get(),
                     illumination=self.illumination_var.get(),fade=self.fade_var.get(),
                     light=self._light_data(),face_levels=self.face_levels,face_strength=self.face_strength.get(),
                     auto=self.auto_mask_enabled,approved_auto=self.approve_auto_var.get(),
@@ -472,7 +488,9 @@ class PhotoRectApp:
         self.noise_level=state['noise']
         self.noise_var.set(self.noise_level or 35)
         self.ratio_var.set(state['ratio']);self.custom_w.set(state['custom_w']);self.custom_h.set(state['custom_h'])
-        self.gray_var.set(state['gray']);self.contrast_var.set(state['contrast'])
+        self._load_mono(state['mono'])
+        self.colorize_var.set(state['colorize'])
+        self.contrast_var.set(state['contrast'])
         self.brightness_var.set(state['brightness']);self.illumination_var.set(state['illumination'])
         self.fade_var.set(state['fade'])
         self.sensitivity_var.set(state['sensitivity']);self.method_var.set(state['method'])
@@ -498,6 +516,7 @@ class PhotoRectApp:
         self.status_var.set('Последнее изменение отменено.')
 
     def _invalidate_geometry(self):
+        self._preview_limit=None
         self._clear_size()
         self._set_face_levels([])
         self.filtered=None
@@ -519,12 +538,16 @@ class PhotoRectApp:
         self.auto_mask_enabled=False
         self.approve_auto_var.set(False)
 
-    def _recompute_preview(self):
+    def _recompute_preview(self,tone_only=False):
         if self.src_work is None:return
         try:
             tone=self._tone()
             limit=1152 if len(tone)>5 else 1600
-            self.corrected_preview=rectify(self.src_work,self.quad,self._ratio(),width_limit=limit,curves=self.curves)
+            # A mixer drag reuses the rectified frame and the profile thumbnails.
+            if not tone_only or self.corrected_preview is None or self._preview_limit!=limit:
+                self.corrected_preview=rectify(self.src_work,self.quad,self._ratio(),width_limit=limit,curves=self.curves)
+                self._preview_limit=limit
+                studio_ui.refresh_looks(self)
             self.working_preview=adjust_photo(self.corrected_preview,*tone)
             self._draw_both()
         except Exception as exc:
@@ -536,12 +559,58 @@ class PhotoRectApp:
         self._remember();self._invalidate_geometry();self._recompute_preview()
         self.status_var.set('Геометрия изменена. Проверь положение ретуши.')
 
-    def toggle_gray(self):
-        if self.src_full is None or self.worker_busy:return
-        previous=self._snapshot()
-        previous['gray']=not self.gray_var.get()
-        self._remember(snapshot=previous)
+    def _set_color_mode(self,mode):
+        self.color_mode=mode
+        self.color_label.set(COLOR_MODES[mode])
+        mono=mode!='color'
+        self.batch_button.configure(text='Все фото со скана · ЧБ' if mono else 'Все фото со скана')
+        self.spots_scale.configure(state='disabled' if mono else 'normal')
+        if mono:self.colorize_var.set(False)
+        has_rgb=self.src_full is not None and self.src_full.ndim==3
+        adjustable=mode not in ('color','neutral') and (mode!='scan' or has_rgb)
+        self.bw_scale.configure(state='normal' if adjustable else 'disabled')
+        for scale in self.mix_scales:
+            scale.configure(state='normal' if mono and has_rgb else 'disabled')
+        self.bw_reset.state(['!disabled' if mono else 'disabled'])
+        for control in self.look_buttons.values():
+            control.state(['disabled' if self.src_full is None else '!disabled'])
+
+    def reset_bw(self,band=None):
+        if not self.worker_busy and self.src_full is not None and self.color_mode!='color':
+            if band is not None and not band.get():return 'break'
+            self._remember()
+            if band is not None:
+                band.set(0)
+            else:
+                self.bw_strength.set(100)
+                for var in self.bw_mix:var.set(0)
+            self._tone_changed()
+        return 'break'
+
+    def change_color(self):
+        mode=next(k for k,label in COLOR_MODES.items() if label==self.color_label.get())
+        if self.src_full is None or self.worker_busy or mode==self.color_mode:
+            self.color_label.set(COLOR_MODES[self.color_mode])
+            return
+        self._remember()
+        self._set_color_mode(mode)
+        if self.preview_job is not None:self.root.after_cancel(self.preview_job)
         self._tone_changed()
+        if not self.worker_busy:
+            if mode!='color' and self.src_full.ndim==2:
+                self.status_var.set('Одноканальный снимок • Микшер недоступен. Для изменения тонов попробуй «Плёнка» или «Матовый».')
+                return
+            self.status_var.set({
+                'color':'Исходный цвет сохранён. Остальные правки остаются в силе.',
+                'scan':'ЧБ для сканов. Подавляет выбросы одного цветового канала без размытия.',
+                'neutral':'Нейтральный ЧБ. Яркость рассчитана по всем трём каналам.',
+                'portrait':'Портрет • Мягкие тени и более светлые оттенки кожи.',
+                'landscape':'Пейзаж • Более светлая зелень и тёмное небо.',
+                'film':'Плёнка • Плотные тени и плавные переходы в светах.',
+                'matte':'Матовый • Приподнятый чёрный и мягкий белый.',
+                'contrast':'Контраст • Глубокие тени и яркие света.',
+                'bright':'Светлый • Осветляет тени и средние тона.',
+            }.get(mode,COLOR_MODES[mode]+' • В результате останутся только оттенки серого.'))
 
     def _set_light_controls(self,values):
         if self.worker_busy or self.src_full is None:return
@@ -579,7 +648,7 @@ class PhotoRectApp:
             self.preview_job=self.root.after(100,self._tone_changed)
             return
         self.preview_job=None
-        self._invalidate_tone();self._recompute_preview()
+        self._invalidate_tone();self._recompute_preview(tone_only=True)
 
     def _repair_changed(self):
         self._clear_size()
@@ -820,6 +889,7 @@ class PhotoRectApp:
         self._set_face_levels([])
         self.result_turns[self._cycle_key()]=(self.rotate_count+k)%4
         self.zoom_center=rotate_point(self.zoom_center,k)
+        studio_ui.refresh_looks(self)
         self._draw_right()
         label=f'Фото №{self.candidate_index+1}' if self._is_scan() else 'Результат'
         orientation=('без поворота','90° влево','180°','90° вправо')[self.rotate_count]
@@ -1147,6 +1217,7 @@ class PhotoRectApp:
     def _sync_actions(self):
         loaded=self.src_full is not None
         self.light_toggle.state(['!disabled' if loaded else 'disabled'])
+        self.color_box.state(['!disabled' if loaded else 'disabled'])
         state=(loaded,bool(self.undo_stack),bool(self.side_editor),self.manual_active,len(self.border_candidates)>1)
         if getattr(self,'_actions_state',None)==state:return
         self._actions_state=state
@@ -1231,11 +1302,14 @@ class PhotoRectApp:
         self.view_repair('mask')
         self.status_var.set('Обведи объект. Мазок сразу войдёт в экспорт. Нажми «После» для просмотра.')
 
+    def _compare_original(self):
+        return self.tool_page.get() in ('Свет','ЧБ') or (self.tool_page.get()=='Обработка' and self.color_mode!='color')
+
     def view_repair(self,mode):
         if self.worker_busy:return
         self.compare=mode=='compare'
         if self.compare:
-            stage='коррекции света' if self.tool_page.get()=='Свет' else 'ретуши'
+            stage='коррекции света и цвета' if self._compare_original() else 'ретуши'
             self.status_var.set(f'Слева — до {stage}, справа — после. Тащи разделитель мышью.')
         self.show_mask_var.set(mode=='mask')
         self.show_repair_var.set(mode in ('after','compare'))
@@ -1296,7 +1370,7 @@ class PhotoRectApp:
                 if self.compare:
                     arr=arr.copy()
                     cut=round(arr.shape[1]*self.divider)
-                    original=self.corrected_preview if self.tool_page.get()=='Свет' else self.working_preview
+                    original=self.corrected_preview if self._compare_original() else self.working_preview
                     before=rotate_result(display_rgb(original),self.rotate_count)
                     arr[:,:cut]=before[:,:cut]
                 self._fit_canvas(c,arr,'right')
@@ -1330,7 +1404,7 @@ class PhotoRectApp:
                 if self.compare:
                     cut=round(tw*self.divider)
                     crop=crop.copy()
-                    original=self.full_rect if self.tool_page.get()=='Свет' and self.full_rect is not None else base
+                    original=self.full_rect if self._compare_original() and self.full_rect is not None else base
                     before=display_rgb(rotate_result(original[y:y+rh,x:x+rw],self.rotate_count))
                     crop[:,:cut]=before[:,:cut]
                 dw,dh=tw*zoom,th*zoom
@@ -1647,7 +1721,9 @@ class PhotoRectApp:
                            for i,item in enumerate(self._scan_frames())],
             'curves_normalized':(self.curves.astype(np.float64)/[w,h]).tolist() if self.curves is not None else None,
             'custom_w':self.custom_w.get(),'custom_h':self.custom_h.get(),
-            'gray':self.gray_var.get(),'contrast':self.contrast_var.get(),
+            'gray':self.color_mode!='color','color_mode':self.color_mode,
+            'bw_strength':self.bw_strength.get(),'bw_mix':[v.get() for v in self.bw_mix],
+            'contrast':self.contrast_var.get(),
             'brightness':self.brightness_var.get(),'illumination':self.illumination_var.get(),
             'fade':self.fade_var.get(),'light':self._light_data(),
             'face_levels':self.face_levels,'face_strength':self.face_strength.get(),
@@ -1716,7 +1792,8 @@ class PhotoRectApp:
             self.manual_active=False;self.manual_points=[]
             self.ratio_var.set(data.get('ratio','По контуру'))
             self.custom_w.set(data.get('custom_w','10'));self.custom_h.set(data.get('custom_h','15'))
-            self.gray_var.set(data.get('gray',True));self.contrast_var.set(data.get('contrast',100))
+            self._load_mono(MonoSettings.from_project(data))
+            self.contrast_var.set(data.get('contrast',100))
             self.brightness_var.set(data.get('brightness',0))
             self.illumination_var.set(data.get('illumination',0))
             self.fade_var.set(data.get('fade',0))
@@ -1982,7 +2059,9 @@ class PhotoRectApp:
             return
         quality=self.quality_var.get()
         n=len(self.border_candidates)
-        folder=filedialog.askdirectory(parent=self.root,title=f'Сохранить {n} фото без ретуши и тоновых настроек')
+        settings=self._mono_settings()
+        color_mode=settings.mode
+        folder=filedialog.askdirectory(parent=self.root,title=f'Сохранить {n} фото без ретуши • {COLOR_MODES[color_mode]}')
         if not folder:return
         src=self.src_full
         h,w=src.shape[:2]
@@ -2000,10 +2079,12 @@ class PhotoRectApp:
                 while path.exists():
                     suffix+=1
                     path=Path(folder)/f'{stem}_{i:02d}_{suffix}{ext}'
-                total+=export_image(path,rotate_result(rectify(src,q,curves=curves),turns),mode,quality)
+                frame=convert_color(rectify(src,q,curves=curves),settings)
+                total+=export_image(path,rotate_result(frame,turns),mode,quality)
+                del frame
             return total
         def finish(total):
-            self.status_var.set(f'Сохранено {n} фото без ретуши • {studio_ui.size_text(total)} • {folder}')
+            self.status_var.set(f'Сохранено {n} фото • {COLOR_MODES[color_mode]} • {studio_ui.size_text(total)} • {folder}')
         self._run('Экспорт скана',work,finish)
 
 

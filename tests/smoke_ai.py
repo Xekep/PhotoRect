@@ -111,6 +111,15 @@ def smoke():
         app.noise_reset.invoke()
         wait()
         assert app.noise_level==0 and app.noise_reset.instate(['disabled'])
+        app.tabs['ЧБ'].invoke()
+        app.look_buttons['film'].invoke()
+        wait()
+        app.apply_noise()
+        wait()
+        assert app.filtered.ndim==2
+        app.save_image()
+        wait()
+        assert load_rgb(out).ndim==2
         assert np.array_equal(load_rgb(src),pixels)
         print('AI GUI OK • lasso, LaMa, split, export, healing, mask, cancel, SCUNet')
     root.destroy()

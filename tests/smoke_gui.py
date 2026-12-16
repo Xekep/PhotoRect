@@ -78,6 +78,28 @@ with tempfile.TemporaryDirectory() as tmp:
         wait()
         assert studio_ui.size_text(len(encoded)) in dialog.call_args.kwargs['title']
         assert (Path(tmp)/'test.jpeg').read_bytes()==encoded
+    app.tabs['ЧБ'].invoke()
+    app.colorize_var.set(True)
+    frame_before=app.corrected_preview
+    app.look_buttons['portrait'].invoke()
+    wait()
+    assert app.corrected_preview is frame_before
+    assert app._packed_export is None and not app.colorize_var.get()
+    assert app.color_box.get()=='Портрет' and app.working_preview.ndim==2
+    assert all(btn.image.width()==82 for btn in app.look_buttons.values())
+    assert app.mix_scales[1].cget('state')=='normal'
+    app.bw_mix[1].set(47)
+    app.bw_strength.set(70)
+    app.reset_bw()
+    assert app._mono_settings()==photo_core.MonoSettings('portrait')
+    app.undo()
+    wait()
+    assert app.bw_mix[1].get()==47 and app.bw_strength.get()==70
+    app.undo()
+    wait()
+    assert app.color_mode=='color' and app.colorize_var.get()
+    app.colorize_var.set(False)
+    assert app.working_preview.ndim==3 and app.mix_scales[1].cget('state')=='disabled'
     normal_width=app.right_canvas.winfo_width()
     for tab in app.tabs.values():
         tab.invoke()
@@ -392,6 +414,29 @@ with tempfile.TemporaryDirectory() as tmp:
         expected=photo_core.rectify(sheet,frame.corners)
         if i==0:expected=np.rot90(expected,-1)
         np.testing.assert_array_equal(photo_core.load_rgb(saved[i]),expected)
+    app.tabs['ЧБ'].invoke()
+    app.look_buttons['film'].invoke()
+    app.bw_mix[1].set(-38)
+    app.bw_strength.set(64)
+    app._tone_changed()
+    settings=app._mono_settings()
+    bw_project=Path(tmp)/'bw.json'
+    photo_core.save_project(bw_project,app._project_data(bw_project))
+    app.load_project_file(str(bw_project))
+    wait()
+    assert app._mono_settings()==settings and 'ЧБ' in app.batch_button['text']
+    bw_folder=Path(tmp)/'bw'
+    bw_folder.mkdir()
+    with patch.object(filedialog,'askdirectory',return_value=str(bw_folder)):
+        app.save_scan()
+        wait()
+    for path in saved:
+        expected=photo_core.convert_color(photo_core.load_rgb(path),settings)
+        np.testing.assert_array_equal(photo_core.load_rgb(bw_folder/path.name),expected)
+    app.load_project_file(str(project_path))
+    wait()
+    assert app.color_mode=='color'
+    app.tabs['Очистка'].invoke()
     app.auto_scratch()
     wait()
     assert app.auto_mask_enabled and app.auto_mask_full.any()

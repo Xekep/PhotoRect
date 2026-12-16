@@ -4,7 +4,8 @@ import json
 from app_paths import config_dir
 import tkinter as tk
 from tkinter import ttk, font
-from photo_core import FORMATS
+from photo_core import FORMATS, display_rgb, rotate_result
+from monochrome import COLOR_MODES, BANDS, convert_color
 from retouch import METHODS
 from version import VERSION
 
@@ -141,6 +142,8 @@ def style(root, p):
     st.configure('Small.Solid.TButton',padding=(6,4))
     st.configure('Tab.TRadiobutton',padding=(3,8),font=(root.medium,-12))
     st.configure('Tool.Tab.TRadiobutton',padding=(4,5))
+    st.configure('Look.Tab.TRadiobutton',padding=(2,3),font=(root.medium,-12))
+    st.configure('Page.Tab.TRadiobutton',padding=(1,8),font=(root.medium,-12))
     st.configure('Tip.TLabel',padding=(9,6),background=p.inverse,foreground=p.on_inverse,
                  font=(root.body,-12),wraplength=300)
     st.configure('Theme.Quiet.TButton',font=('Segoe UI Symbol',-18),padding=(10,2))
@@ -284,6 +287,20 @@ def face_dialog(app, items):
     ttk.Button(buttons,text='Отмена',command=dialog.destroy,style='Quiet.TButton').pack(side='right',padx=6)
 
 
+def refresh_looks(app):
+    """Show the available profiles at full strength on the selected print."""
+    if app.tool_page.get()!='ЧБ' or app.corrected_preview is None:return
+    from PIL import Image, ImageTk, ImageOps
+    import numpy as np
+    frame=rotate_result(app.corrected_preview,app.rotate_count)
+    # Use a common centre crop so portrait and landscape samples are never stretched.
+    sample=ImageOps.fit(Image.fromarray(display_rgb(frame)),(82,43),method=Image.Resampling.LANCZOS)
+    for mode,control in app.look_buttons.items():
+        thumbnail=Image.fromarray(convert_color(np.asarray(sample),mode))
+        control.image=ImageTk.PhotoImage(thumbnail,master=app.root)
+        control.configure(image=control.image)
+
+
 def build(app,ratios):
     root = app.root
     app.sliders,app.combos = [],[]
@@ -319,14 +336,16 @@ def build(app,ratios):
     def check(parent,title,var,cmd=None):
         ttk.Checkbutton(parent,text=title,variable=var,command=cmd).pack(anchor='w')
 
-    def slider(parent,title,var,lo,hi,cmd=None):
+    def slider(parent,title,var,lo,hi,cmd=None,chip=None):
         line=row(parent,1)
+        if chip:
+            ttk.Label(line,text='●',foreground=chip,font=(root.body,-14)).pack(side='left',padx=(0,4))
         label(line,title).pack(side='left')
         ttk.Label(line,textvariable=var,width=4,anchor='e',style='Blue.TLabel').pack(side='right')
         scale=tk.Scale(line,variable=var,from_=lo,to=hi,orient='horizontal',showvalue=False,
-                       length=106,width=8,sliderlength=10,sliderrelief='flat',bd=0,
+                       length=122 if chip else 106,width=8,sliderlength=10,sliderrelief='flat',bd=0,
                        highlightthickness=1,command=cmd)
-        scale.pack(side='right',padx=(6,0),pady=7)
+        scale.pack(side='right',padx=(5,0),pady=6 if chip else 7)
         app.sliders.append(scale)
         if cmd==app._tone_slider:
             # Keep one undo step for a complete drag, including the original mask.
@@ -442,23 +461,24 @@ def build(app,ratios):
     side.pack(side='right',fill='y',padx=(15,0))
     side.pack_propagate(False)
     tabs=row(side)
-    tabs.columnconfigure((0,1,2,3,4),weight=1)
+    tabs.columnconfigure(tuple(range(6)),weight=1)
     stack=ttk.Frame(side,style='Rule.TFrame',padding=(1,0,1,1))
     stack.pack(fill='both',expand=True)
     stack.rowconfigure(0,weight=1)
     stack.columnconfigure(0,weight=1)
     app.tool_page=tk.StringVar(value='Обработка')
-    edit,lighting,repair,clean,finish=pages=[ttk.Frame(stack) for _ in range(5)]
+    edit,lighting,bw,repair,clean,finish=pages=[ttk.Frame(stack) for _ in range(6)]
     app.tabs={}
     def show_page(selected):
         for page in pages:
             if page is selected:page.grid()
             else:page.grid_remove()
+        if selected is bw:refresh_looks(app)
         if app.compare:app.view_repair('compare')
-    for col,(title,page) in enumerate((('Обработка',edit),('Свет',lighting),('Ретушь',repair),('Очистка',clean),('Финиш',finish))):
+    for col,(title,page) in enumerate((('Обработка',edit),('Свет',lighting),('ЧБ',bw),('Ретушь',repair),('Очистка',clean),('Финиш',finish))):
         page.grid(row=0,column=0,sticky='nsew')
         tab=ttk.Radiobutton(tabs,text=title,variable=app.tool_page,value=title,
-                            style='Tab.TRadiobutton',command=lambda p=page:show_page(p))
+                            style='Page.Tab.TRadiobutton',command=lambda p=page:show_page(p))
         app.tabs[title]=tab
         tab.grid(row=0,column=col,sticky='ew')
     show_page(edit)
@@ -497,11 +517,17 @@ def build(app,ratios):
     slider(light,'Контраст',app.contrast_var,60,150,app._tone_slider)
     slider(light,'Яркость',app.brightness_var,-60,60,app._tone_slider)
     slider(light,'Ровный свет',app.illumination_var,0,100,app._tone_slider)
-    check(light,'Чёрно-белое фото',app.gray_var,app.toggle_gray)
+    r=row(light,2)
+    label(r,'Цвет / ЧБ').pack(side='left',padx=(0,7))
+    app.color_box=combo(r,app.color_label,list(COLOR_MODES.values()),app.change_color,17)
+    app.color_box.pack(fill='x',expand=True)
+    hint(app.color_box,'На вкладке «ЧБ» есть миниатюры и микшер цветов. '
+                       'Фильтр действует и при экспорте всех фото со скана.')
     export=group(edit,'Экспорт без ретуши')
     button(export,'Архивный оригинал',lambda:app.save_image(archive=True),'Flat',
-           'Сохранить выровненный снимок без ретуши и коррекции света',photo=True).pack(fill='x',pady=2)
-    app.batch_button=button(export,'Все фото со скана',app.save_scan,'Flat')
+           'Сохранить выровненный снимок в исходном цвете без ретуши и коррекции света',photo=True).pack(fill='x',pady=2)
+    app.batch_button=button(export,'Все фото со скана',app.save_scan,'Flat',
+                            'Применить выбранный режим цвета ко всем кадрам без ретуши и правок света')
     app.batch_button.pack(fill='x',pady=2)
     app.batch_button.state(['disabled'])
 
@@ -514,6 +540,7 @@ def build(app,ratios):
         ('spots','Цветные пятна',0,'Для однотонных отпечатков. Ослабляет пятна, сохраняя общий оттенок бумаги.')
     ]:
         scale=slider(tone,caption,app.light_vars[key],low,100,app._tone_slider)
+        if key=='spots':app.spots_scale=scale
         hint(scale,description)
     r=row(tone,3)
     app.light_preset=button(r,'Выцветшее фото',app.light_preset_apply,'Flat',photo=True)
@@ -531,6 +558,34 @@ def build(app,ratios):
     app.remove_light=button(local,'Убрать мазки света',app.clear_light_brush,'Small.Quiet')
     app.remove_light.pack(fill='x',pady=3)
     hint(app.light_preset,'Мягкая коррекция света и контраста. Сравни результат шторкой «Сравнить».')
+
+    looks=ttk.Frame(bw,padding=(6,6,6,2))
+    looks.pack(fill='x')
+    looks.columnconfigure((0,1,2),weight=1,uniform='profile')
+    app.look_buttons={}
+    for i,(mode,name) in enumerate(COLOR_MODES.items()):
+        control=ttk.Radiobutton(looks,text='Цвет' if mode=='color' else name,
+                                variable=app.color_label,value=name,compound='top',
+                                command=app.change_color,style='Look.Tab.TRadiobutton')
+        control.grid(row=i//3,column=i%3,padx=1,pady=1,sticky='ew')
+        app.look_buttons[mode]=control
+    controls=ttk.Frame(bw,padding=(12,0,12,0))
+    controls.pack(fill='x')
+    app.bw_scale=slider(controls,'Сила фильтра',app.bw_strength,0,100,app._tone_slider)
+    hint(app.bw_scale,'При нуле останется нейтральная чёрно-белая основа. Микшер действует отдельно.')
+    rule(bw)
+    mixer=ttk.Frame(bw,padding=(12,4,12,0))
+    mixer.pack(fill='x')
+    r=row(mixer,1)
+    label(r,'МИКШЕР ЧБ','Section.').pack(side='left')
+    app.bw_reset=button(r,'Сброс',app.reset_bw,'Small.Quiet','Вернуть силу фильтра на 100% и обнулить микшер')
+    app.bw_reset.pack(side='right')
+    app.mix_scales=[]
+    for var,(title,_,chip) in zip(app.bw_mix,BANDS):
+        scale=slider(mixer,title,var,-100,100,app._tone_slider,chip)
+        app.mix_scales.append(scale)
+        hint(scale,'Влево — затемнить этот цвет исходника, вправо — осветлить. Двойной щелчок обнуляет ползунок.')
+        scale.bind('<Double-Button-1>',lambda event,v=var:app.reset_bw(v))
 
     brush=group(repair,'Ручная ретушь')
     button(brush,'Удалить объект  •  LaMa',app.smart_remove,'Flat',
