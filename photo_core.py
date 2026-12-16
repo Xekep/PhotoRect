@@ -504,6 +504,43 @@ def rotate_point(point, turns):
     return [x,y]
 
 
+def zoom_anchor(mapping, displayed, cursor, fitted):
+    """Return canvas and relative image coordinates in the *displayed* orientation."""
+    x0,y0,scale,sx,sy,w,h=mapping
+    dw,dh=displayed
+    x,y=cursor
+    if not (x0<=x<x0+dw and y0<=y<y0+dh):
+        return None
+    # An integer canvas coordinate denotes the centre of one screen pixel.
+    # Fit uses a reduced preview rounded independently on each axis.
+    dx,dy=x-x0+.5,y-y0+.5
+    if fitted:
+        return x,y,dx/dw,dy/dh
+    return x,y,(sx+dx/scale)/w,(sy+dy/scale)/h
+
+
+def zoom_viewport(size, canvas, zoom, center, anchor=None):
+    """Clip the drawn bitmap, keeping any margin needed to anchor a border pixel."""
+    def axis(i):
+        length=size[i]
+        span=max(1,(canvas[i]-8)//zoom)
+        pad=(canvas[i]-span*zoom)//2
+        if anchor is None:
+            start=round(center[i]*length-span/2)
+        else:
+            start=int(anchor[i+2]*length)-(anchor[i]-pad)//zoom
+        # Keep at least half of the viewport over the photo (or its centre
+        # reachable for a small photo). No off-image pixels are sampled.
+        start=max(-(span//2),min(length-(span+1)//2,start))
+        first=max(0,start)
+        count=min(length,start+span)-first
+        return pad+(first-start)*zoom,first,count,(start+span/2)/length
+
+    x0,sx,tw,cx=axis(0)
+    y0,sy,th,cy=axis(1)
+    return x0,y0,sx,sy,tw,th,[cx,cy]
+
+
 def result_viewport(shape, rect, turns):
     """Map a rotated viewport back to an unrotated mask without a full copy."""
     h,w = shape[:2]

@@ -45,7 +45,10 @@ from border_detector import QuadProposal
 from scan_edges import review_print
 from edge_review import SideEditor
 from angle_hint import draw_angle, loupe_position
-from photo_core import FORMATS, encode_image, export_image, save_encoded, output_size, rotate_result, rotate_point, result_viewport
+from photo_core import (
+    FORMATS, encode_image, export_image, save_encoded, output_size, rotate_result,
+    rotate_point, result_viewport, zoom_anchor, zoom_viewport,
+)
 
 
 class PhotoRectApp:
@@ -153,6 +156,10 @@ class PhotoRectApp:
         self._build()
         self._set_color_mode('color')
         self.noise_var.trace_add('write',lambda *_:self._sync_noise_ui())
+        for var in (self.contrast_var,self.brightness_var,self.illumination_var,self.fade_var,
+                    self.face_strength,self.colorize_var,self.upscale_var,self.bw_strength,
+                    *self.light_vars.values(),*self.bw_mix):
+            var.trace_add('write',self._sync_panel)
         self._sync_repair_ui()
         self._packed_export=None
         self._pref_job=None
@@ -313,7 +320,7 @@ class PhotoRectApp:
                           retouch.METHODS[self.method_var.get()],self.radius_var.get(),
                           self.full_rect,self.full_base,self.noise_level,self.filtered)
 
-    def _prepare_zoom(self,repaired):
+    def _prepare_zoom(self,repaired,anchor=None):
         if self.worker_busy:return
         plan=self._plan()
         def finish(result):
@@ -322,7 +329,7 @@ class PhotoRectApp:
             if repaired:
                 self.filtered=plan.filtered
                 self.full_repaired=result
-            self._draw_right()
+            self._draw_right(anchor)
         self._run('Реставрация' if repaired else 'Увеличение',plan.repaired if repaired else plan.adjusted,finish,repaired)
 
     def _enable_drop(self):
@@ -596,7 +603,7 @@ class PhotoRectApp:
         self.bw_scale.configure(state='normal' if adjustable else 'disabled')
         for scale in self.mix_scales:
             scale.configure(state='normal' if mono and has_rgb else 'disabled')
-        self.bw_reset.state(['!disabled' if mono else 'disabled'])
+        self._sync_panel()
         for control in self.look_buttons.values():
             control.state(['disabled' if self.src_full is None else '!disabled'])
 
@@ -1272,7 +1279,7 @@ class PhotoRectApp:
         def finish(_):
             self.ai_lines_var.set(True)
             self.protect_var.set('Глаза и рот')
-            self.ai_label.set('Модели ИИ установлены')
+            self.ai_label.set('Сведения о моделях ИИ')
             self.status_var.set(f'Модели готовы • {root}')
         self._run('Установка ИИ',lambda report:ai_pack.install(root,device,report),finish,True)
 
@@ -1282,10 +1289,38 @@ class PhotoRectApp:
         self.noise_reset.state(['!disabled' if current else 'disabled'])
         enabled=self.src_full is not None and requested!=current
         self.noise_apply.state(['!disabled' if enabled else 'disabled'])
-        note=f'Применено {current}%' if current else 'Шумоподавление выключено'
+        note=f'В экспорт войдёт {current}%' if current else 'Шумоподавление выключено'
         if current and requested!=current:
             note+=f'  •  выбрано {requested}%'
-        self.noise_note.configure(text=note)
+        self.noise_note.configure(text=note,style='Status.TLabel' if current else 'Muted.TLabel')
+        self.noise_apply.configure(text='Применено' if current and current==requested
+                                    else 'Применить шумоподавление')
+
+    def _sync_panel(self,*_):
+        loaded=self.src_full is not None
+        tone=(self.contrast_var.get(),self.brightness_var.get(),self.illumination_var.get())
+        light=any(v.get() for v in self.light_vars.values())
+        mono=self.color_mode!='color' and (self.bw_strength.get()!=100 or any(v.get() for v in self.bw_mix))
+        faces=any(row[2] for row in self.face_levels) if self.face_levels else self.face_strength.get()
+        finish=faces or self.colorize_var.get() or self.upscale_var.get()
+        for control,enabled in ((self.tone_reset,tone!=(100,0,0)),(self.light_reset,light),
+                                (self.bw_reset,mono),(self.fade_reset,self.fade_var.get()),
+                                (self.finish_button,finish),(self.glare_check,self.glare_aligned is not None)):
+            control.state(['!disabled' if loaded and enabled else 'disabled'])
+
+    def reset_tone(self):
+        if self.src_full is None or self.worker_busy:return
+        self._remember()
+        self.contrast_var.set(100)
+        self.brightness_var.set(0)
+        self.illumination_var.set(0)
+        self._tone_changed()
+
+    def reset_fade(self):
+        if self.src_full is None or self.worker_busy:return
+        self._remember()
+        self.fade_var.set(0)
+        self._tone_changed()
 
     def _sync_actions(self):
         loaded=self.src_full is not None
@@ -1294,7 +1329,9 @@ class PhotoRectApp:
         state=(loaded,bool(self.undo_stack),bool(self.side_editor),self.manual_active,len(self.border_candidates)>1)
         if getattr(self,'_actions_state',None)==state:return
         self._actions_state=state
-        for btn in self.photo_buttons:
+        self.manual_button.configure(text='Отменить разметку' if self.manual_active else '4 угла вручную',
+                                     style='Panel.Solid.TButton' if self.manual_active else 'Quiet.TButton')
+        for btn in (self.curve_check,*self.tool_buttons.values(),*self.photo_buttons):
             btn.state(['!disabled' if loaded else 'disabled'])
         self.undo_button.state(['!disabled' if self.undo_stack or self.side_editor else 'disabled'])
         self.expand_button.state(['!disabled' if loaded and not self.side_editor and not self.manual_active else 'disabled'])
@@ -1316,7 +1353,10 @@ class PhotoRectApp:
             btn.configure(style='Small.Solid.TButton' if mode==view else 'Small.Quiet.TButton')
         self.find_defects.state(['disabled' if self.src_full is None else '!disabled'])
         self.reset_defects.state(['!disabled' if found else 'disabled'])
-        self.apply_defects.configure(text='Очистка применена' if applied else '2. Применить очистку')
+        self.find_defects.configure(style='Panel.Flat.TButton' if found else 'Panel.Solid.TButton',
+                                    text='Найти заново' if found else 'Найти дефекты')
+        self.apply_defects.configure(text='Очистка применена' if applied else 'Применить очистку')
+        self.defect_note.configure(style='Status.TLabel' if applied else 'Muted.TLabel')
         self.apply_defects.state(['!disabled' if found and not applied else 'disabled'])
         if applied:
             note='Очистка войдёт в экспорт.'
@@ -1427,8 +1467,9 @@ class PhotoRectApp:
             return img
         return display_rgb(arr)
 
-    def _draw_right(self):
+    def _draw_right(self,anchor=None):
         self._sync_repair_ui()
+        self._sync_panel()
         self.remove_light.state(['!disabled' if self.light_strokes else 'disabled'])
         c=self.right_canvas;c.delete('all')
         if self.working_preview is None:
@@ -1451,16 +1492,14 @@ class PhotoRectApp:
                 # At 100%/200% paint and inspect pixels at actual export resolution.
                 repaired=self.show_repair_var.get() and not self.painting
                 if self.full_base is None or (repaired and self.full_repaired is None):
-                    self._prepare_zoom(repaired)
+                    self._prepare_zoom(repaired,anchor)
                     return
                 base=self.full_base
                 h,w=rotate_result(base,self.rotate_count).shape[:2]
                 cw,ch=c.winfo_width(),c.winfo_height()
                 zoom=2 if self.zoom_var.get()=='200%' else 1
-                tw=max(1,min(w,int((cw-8)/zoom)))
-                th=max(1,min(h,int((ch-8)/zoom)))
-                sx=int(np.clip(round(self.zoom_center[0]*w-tw/2),0,max(0,w-tw)))
-                sy=int(np.clip(round(self.zoom_center[1]*h-th/2),0,max(0,h-th)))
+                x0,y0,sx,sy,tw,th,self.zoom_center=zoom_viewport(
+                    (w,h),(cw,ch),zoom,self.zoom_center,anchor)
                 x,y,rw,rh=result_viewport(base.shape,(sx,sy,tw,th),self.rotate_count)
                 raw=self.full_repaired if repaired else base
                 crop=display_rgb(rotate_result(raw[y:y+rh,x:x+rw],self.rotate_count))
@@ -1482,7 +1521,6 @@ class PhotoRectApp:
                     crop[:,:cut]=before[:,:cut]
                 dw,dh=tw*zoom,th*zoom
                 out=ImageTk.PhotoImage(Image.fromarray(crop).resize((dw,dh),Image.Resampling.NEAREST),master=self.root)
-                x0,y0=(cw-dw)//2,(ch-dh)//2
                 c.create_image(x0,y0,anchor='nw',image=out)
                 self.right_image=out
                 self.right_mapping=(x0,y0,float(zoom),sx,sy,w,h)
@@ -1506,11 +1544,18 @@ class PhotoRectApp:
             self.status_var.set(f'Ошибка предпросмотра: {exc}')
 
     def _wheel_zoom(self,e,direction=None):
-        if self.src_full is None:return
-        choices=['Вписать','100%','200%']
+        if self.right_mapping is None or self.worker_busy or self.painting or self.sliding:return
+        choices=('Вписать','100%','200%')
         at=choices.index(self.zoom_var.get())
-        delta=direction if direction is not None else (1 if e.delta>0 else -1)
-        self.zoom_var.set(choices[max(0,min(2,at+delta))]);self._draw_right()
+        delta=direction if direction is not None else e.delta
+        if not delta:return
+        target=at+(1 if delta>0 else -1)
+        if not 0<=target<len(choices):return
+        size=self.right_image.width(),self.right_image.height()
+        anchor=zoom_anchor(self.right_mapping,size,(e.x,e.y),at==0) if target else None
+        self.zoom_var.set(choices[target])
+        self._draw_right(anchor)
+        return 'break'
 
     def _pan_begin(self,e):
         self.pan_start=(e.x,e.y);self.pan_center_start=tuple(self.zoom_center)
@@ -1951,6 +1996,7 @@ class PhotoRectApp:
     def _set_face_levels(self,levels):
         if self.face_levels and not levels:self.face_strength.set(0)
         self.face_levels=levels
+        self._sync_panel()
         self.face_scale.configure(state='disabled' if levels else 'normal')
         count=sum(bool(row[2]) for row in levels)
         self.face_button.configure(text=f'Выбрано лиц  {count} из {len(levels)}' if levels else 'Выбрать лица')

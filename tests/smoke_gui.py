@@ -100,11 +100,29 @@ with tempfile.TemporaryDirectory() as tmp:
     assert app.color_mode=='color' and app.colorize_var.get()
     app.colorize_var.set(False)
     assert app.working_preview.ndim==3 and app.mix_scales[1].cget('state')=='disabled'
+    assert app.tone_reset.instate(['disabled']) and app.light_reset.instate(['disabled'])
+    assert app.fade_reset.instate(['disabled']) and app.finish_button.instate(['disabled'])
+    app.upscale_var.set(True)
+    assert app.finish_button.instate(['!disabled'])
+    app.upscale_var.set(False)
+    app.fade_var.set(80)
+    app.contrast_var.set(125)
+    app.tone_reset.invoke()
+    assert app.contrast_var.get()==100 and app.fade_var.get()==80
+    app.fade_reset.invoke()
+    assert app.fade_var.get()==0 and app.fade_reset.instate(['disabled'])
+    app.undo()
+    app.undo()
+    app.contrast_var.set(100)
+    app.fade_var.set(0)
+    app._tone_changed()
     normal_width=app.right_canvas.winfo_width()
     for tab in app.tabs.values():
         tab.invoke()
         root.update()
         assert tab.instate(['selected'])
+        assert tab.winfo_width()>=90 and tab.cget('image')
+    assert len({b.winfo_y() for b in app.tabs.values()})==2
     app.tabs['Ретушь'].invoke()
     root.update()
     for name,button in app.tool_buttons.items():
@@ -129,7 +147,7 @@ with tempfile.TemporaryDirectory() as tmp:
     app.tabs['Свет'].invoke()
     root.update()
     app.light_preset.invoke()
-    assert app.light_vars['clahe'].get()>0
+    assert app.light_vars['clahe'].get()>0 and app.light_reset.instate(['!disabled'])
     app.light_toggle.invoke()
     x0,y0,s,ox,oy,w,h=app.right_mapping
     e=SimpleNamespace(x=round(x0+w*s*.3),y=round(y0+h*s*.45),num=1,state=0)
@@ -256,6 +274,21 @@ with tempfile.TemporaryDirectory() as tmp:
     app.save_image()
     wait()
     assert np.array_equal(photo_core.load_rgb(export),np.rot90(straight,-1))
+    # Start on an off-centre detail with an uncached rotated result. The
+    # asynchronous full-size render must retain the initial wheel coordinates.
+    app.full_base=app.full_repaired=None
+    x0,y0=app.right_mapping[:2]
+    dw,dh=app.right_image.width(),app.right_image.height()
+    x,y=x0+dw//3,y0+dh*2//3
+    target=(int((x+.5-x0)*straight.shape[0]/dw),int((y+.5-y0)*straight.shape[1]/dh))
+    for delta,zoom in ((120,1),(120,2),(-120,1)):
+        app.right_canvas.event_generate('<MouseWheel>',x=x,y=y,delta=delta)
+        wait()
+        assert app.right_mapping[2]==zoom
+        assert app._pixel(app.right_mapping,x,y)==target
+    app._wheel_zoom(SimpleNamespace(x=x,y=y),-1)
+    wait()
+    assert app.zoom_var.get()=='Вписать'
     app.zoom_var.set('100%')
     app._draw_right()
     wait()
@@ -441,6 +474,7 @@ with tempfile.TemporaryDirectory() as tmp:
     app.auto_scratch()
     wait()
     assert app.auto_mask_enabled and app.auto_mask_full.any()
+    assert app.find_defects['style']=='Panel.Flat.TButton' and app.apply_defects['style']=='Panel.Solid.TButton'
     assert app.apply_defects.instate(['!disabled'])
     assert 'только в предпросмотре' in app.defect_note.cget('text')
     before_apply_height=app.right_canvas.winfo_height()

@@ -95,8 +95,19 @@ def _button_layout(root, theme):
                              ('focus',down if name=='Solid' else focus),width=1,height=1,border=1,sticky='nsew')
         theme.layout(name+'.TButton',[(name+'.edge',dict(sticky='nsew',children=[
             ('Button.padding',dict(sticky='nsew',children=[('Button.label',dict(sticky='nsew'))]))]))])
-    theme.element_create('Tab.edge','image',regular,('selected',accent),('pressed',down),
-                         ('active',hover),('focus',focus),width=1,height=1,border=1,sticky='nsew')
+    root.checks={name:tk.PhotoImage(master=root,width=22,height=16)
+                 for name in ('off','on','active','disabled')}
+    theme.element_create('Panel.indicator','image',root.checks['off'],
+                         ('disabled',root.checks['disabled']),('selected',root.checks['on']),
+                         ('active',root.checks['active']))
+    layout=theme.layout('TCheckbutton')
+    children=layout[0][1]['children']
+    children[0]=('Panel.indicator',dict(side='left',sticky=''))
+    theme.layout('TCheckbutton',layout)
+    theme.element_create('Tab.edge','image',swatch('quietTab'),('disabled',disabled),
+                         ('selected','focus',swatch('tabFocus')),('selected',swatch('selected')),
+                         ('pressed',down),('active',hover),('focus',focus),
+                         width=1,height=1,border=1,sticky='nsew')
     theme.layout('Tab.TRadiobutton',[('Tab.edge',dict(sticky='nsew',children=[
         ('Radiobutton.padding',dict(sticky='nsew',children=[
             ('Radiobutton.label',dict(sticky='nsew'))]))]))])
@@ -111,12 +122,22 @@ def style(root, p):
         _button_layout(root,st)
     for key, (bg,edge) in {
         'regular':(p.bg,p.border), 'accent':(p.inverse,p.inverse),
+        'quietTab':(p.bg,p.line), 'selected':('#192b45' if p==DARK else '#e1ebfb',p.blue),
+        'tabFocus':('#203b61' if p==DARK else '#cbdfff',p.blue),
         'quiet':(p.bg,p.line), 'hover':(p.well,p.blue),
         'down':(p.blue,p.blue), 'focus':(p.bg,p.blue), 'disabled':(p.bg,p.line)
     }.items():
         tile = root.swatches[key]
         tile.put(edge,to=(0,0,300,46))
         tile.put(bg,to=(1,1,299,45))
+    for name,tile in root.checks.items():
+        edge={'on':p.blue,'active':p.blue,'off':p.border,'disabled':p.line}[name]
+        tile.put(edge,to=(0,0,16,16))
+        if name=='on':
+            for x,y in enumerate((7,8,9,10,9,8,7,6,5,4),3):
+                tile.put(p.bg,to=(x,y-1,x+1,y+2))
+        else:
+            tile.put(p.bg,to=(1,1,15,15))
     root.option_add('*TCombobox*Listbox.background',p.bg)
     root.option_add('*TCombobox*Listbox.foreground',p.ink)
     root.option_add('*TCombobox*Listbox.selectBackground',p.inverse)
@@ -128,8 +149,10 @@ def style(root, p):
     st.configure('Rule.TFrame',background=p.line)
     st.configure('TLabel',background=p.bg,foreground=p.ink)
     st.configure('Muted.TLabel',foreground=p.muted,font=(root.body,-12))
+    st.configure('Status.TLabel',foreground=p.blue,font=(root.medium,-12))
     st.configure('Mono.TLabel',foreground=p.muted,font=('Consolas',-12))
     st.configure('Section.TLabel',font=MONO,foreground=p.strong)
+    st.configure('Panel.TLabel',font=(root.medium,-14),foreground=p.strong)
     st.configure('Blue.TLabel',font=MONO,foreground=p.blue)
     st.configure('Brand.TLabel',font=(root.display,-19),foreground=p.strong)
     for name in ('Flat.TButton','Quiet.TButton','Solid.TButton','Tab.TRadiobutton'):
@@ -140,10 +163,15 @@ def style(root, p):
                                 ('active',p.bg if primary else p.blue),('focus',p.bg if primary else p.ink)])
     st.configure('Small.Quiet.TButton',padding=(5,4))
     st.configure('Small.Solid.TButton',padding=(6,4))
+    st.map('Tab.TRadiobutton',foreground=[('disabled',p.muted),('selected',p.blue),
+                                           ('pressed',p.bg),('active',p.blue)])
     st.configure('Tab.TRadiobutton',padding=(3,8),font=(root.medium,-12))
+    st.configure('Reset.Quiet.TButton',padding=(5,6),width=7,font=(root.body,-12))
+    st.configure('Panel.Flat.TButton',padding=(6,6))
+    st.configure('Panel.Solid.TButton',padding=(6,6))
     st.configure('Tool.Tab.TRadiobutton',padding=(4,5))
     st.configure('Look.Tab.TRadiobutton',padding=(2,3),font=(root.medium,-12))
-    st.configure('Page.Tab.TRadiobutton',padding=(1,8),font=(root.medium,-12))
+    st.configure('Page.Tab.TRadiobutton',padding=(2,6),font=(root.medium,-12))
     st.configure('Tip.TLabel',padding=(9,6),background=p.inverse,foreground=p.on_inverse,
                  font=(root.body,-12),wraplength=300)
     st.configure('Theme.Quiet.TButton',font=('Segoe UI Symbol',-18),padding=(10,2))
@@ -157,14 +185,51 @@ def style(root, p):
                selectbackground=[('readonly',p.bg)],selectforeground=[('readonly',p.ink)],
                lightcolor=[('focus',p.bg)],darkcolor=[('focus',p.bg)],
                bordercolor=[('focus',p.blue),('active',p.border)])
-    st.configure('TCheckbutton',background=p.bg,foreground=p.ink,indicatorbackground=p.bg,
-                 indicatorforeground=p.on_inverse,indicatormargin=5,padding=(0,3))
+    st.configure('TCheckbutton',background=p.bg,foreground=p.ink,padding=(0,3))
     st.map('TCheckbutton',background=[('active',p.bg)],
-           indicatorbackground=[('selected',p.inverse),('active',p.well)])
+           foreground=[('disabled',p.muted),('active',p.blue)])
     st.configure('Horizontal.TProgressbar',background=ACCENT,troughcolor=p.well,
                  borderwidth=0,lightcolor=ACCENT,darkcolor=ACCENT)
     st.configure('Horizontal.TScale',background=p.inverse,troughcolor=p.line,
                  borderwidth=0,sliderlength=12)
+
+
+def _page_icons(app):
+    """Small line icons for the six tool pages, independent of installed symbol fonts."""
+    from PIL import Image, ImageDraw, ImageTk
+
+    def draw(index, color):
+        image = Image.new('RGBA',(80,80))
+        pen = ImageDraw.Draw(image)
+        def line(*xy):
+            pen.line([round(v*4) for v in xy], fill=color, width=6, joint='curve')
+        if index == 0:  # crop
+            line(5,1,5,15,19,15)
+            line(1,5,15,5,15,19)
+        elif index == 1:  # exposure
+            pen.ellipse((23,23,57,57),outline=color,width=6)
+            for x,y in [(0,9),(9,0),(6.5,6.5),(6.5,-6.5)]:
+                for sign in (-1,1):
+                    line(10+x*sign,10+y*sign,10+x*sign*.73,10+y*sign*.73)
+        elif index == 2:
+            pen.pieslice((8,8,72,72),90,270,fill=color)
+            pen.ellipse((8,8,72,72),outline=color,width=6)
+        elif index == 3:  # brush
+            line(6,11,15,2,18,5,9,14,6,11)
+            pen.polygon([(24,44),(36,56),(30,68),(4,72),(12,63),(14,52)],fill=color)
+        elif index == 4:
+            line(8,3,10,9,16,11,10,13,8,19,6,13,1,11,6,9,8,3)
+            line(16,1,16,7)
+            line(13,4,19,4)
+        else:  # final print
+            pen.rounded_rectangle((7,12,73,68),radius=6,outline=color,width=6)
+            line(5.5,10,8.5,13,14.5,7)
+        return ImageTk.PhotoImage(image.resize((16,16), Image.Resampling.LANCZOS),master=app.root)
+
+    for i,tab in enumerate(app.tabs.values()):
+        off,on=draw(i,app.palette.ink),draw(i,app.palette.blue)
+        tab.icons=(off,on)
+        tab.configure(image=(off,'selected',on,'active',on),compound='left')
 
 
 def refresh_theme(app):
@@ -172,6 +237,7 @@ def refresh_theme(app):
     if app.root.cget('background') != p.bg:
         style(app.root,p)
     app.theme_button.configure(text='☀' if p == DARK else '☾')
+    _page_icons(app)
     app.status_label.configure(foreground=p.muted)
     app.welcome.configure(highlightbackground=p.line)
     for canvas in (app.left_canvas,app.right_canvas,app.welcome):
@@ -334,7 +400,9 @@ def build(app,ratios):
         return box
 
     def check(parent,title,var,cmd=None):
-        ttk.Checkbutton(parent,text=title,variable=var,command=cmd).pack(anchor='w')
+        control=ttk.Checkbutton(parent,text=title,variable=var,command=cmd)
+        control.pack(anchor='w')
+        return control
 
     def slider(parent,title,var,lo,hi,cmd=None,chip=None):
         line=row(parent,1)
@@ -345,7 +413,7 @@ def build(app,ratios):
         scale=tk.Scale(line,variable=var,from_=lo,to=hi,orient='horizontal',showvalue=False,
                        length=122 if chip else 106,width=8,sliderlength=10,sliderrelief='flat',bd=0,
                        highlightthickness=1,command=cmd)
-        scale.pack(side='right',padx=(5,0),pady=6 if chip else 7)
+        scale.pack(side='right',padx=(5,0),pady=5 if chip else 7)
         app.sliders.append(scale)
         if cmd==app._tone_slider:
             # Keep one undo step for a complete drag, including the original mask.
@@ -367,10 +435,11 @@ def build(app,ratios):
 
     def group(parent,text):
         rule(parent)
-        head=ttk.Frame(parent,padding=(13,8,13,6))
+        head=ttk.Frame(parent,padding=(13,7,13,5))
         head.pack(fill='x')
-        label(head,text.upper(),'Section.').pack(side='left')
-        body=ttk.Frame(parent,padding=(13,0,13,8))
+        label(head,text,'Panel.').pack(side='left')
+        body=ttk.Frame(parent,padding=(13,0,13,7))
+        body.header=head
         body.pack(fill='x')
         return body
 
@@ -460,11 +529,11 @@ def build(app,ratios):
 
     work=ttk.Frame(content,padding=(18,1,18,14))
     work.pack(fill='both',expand=True)
-    side=ttk.Frame(work,width=292)
+    side=ttk.Frame(work,width=316)
     side.pack(side='right',fill='y',padx=(15,0))
     side.pack_propagate(False)
     tabs=row(side)
-    tabs.columnconfigure(tuple(range(6)),weight=1)
+    tabs.columnconfigure((0,1,2),weight=1,uniform='pages')
     stack=ttk.Frame(side,style='Rule.TFrame',padding=(1,0,1,1))
     stack.pack(fill='both',expand=True)
     stack.rowconfigure(0,weight=1)
@@ -483,22 +552,24 @@ def build(app,ratios):
         tab=ttk.Radiobutton(tabs,text=title,variable=app.tool_page,value=title,
                             style='Page.Tab.TRadiobutton',command=lambda p=page:show_page(p))
         app.tabs[title]=tab
-        tab.grid(row=0,column=col,sticky='ew')
+        tab.grid(row=col//3,column=col%3,sticky='ew',padx=(0,2 if col%3!=2 else 0),pady=(0,2))
     show_page(edit)
 
     geo=group(edit,'Геометрия')
     r=row(geo,2)
-    app.detect_button=button(r,'Найти контур',app.auto_detect,'Flat',photo=True)
-    app.detect_button.pack(side='left',expand=True,fill='x',padx=(0,3))
-    app.next_button=button(r,'Другой вариант',app.next_candidate)
-    app.next_button.pack(side='left',expand=True,fill='x',padx=(3,0))
+    r.columnconfigure((0,1),weight=1,uniform='detect')
+    app.detect_button=button(r,'Найти контур',app.auto_detect,'Panel.Solid',photo=True)
+    app.detect_button.grid(row=0,column=0,sticky='ew',padx=(0,3))
+    app.next_button=button(r,'Другой вариант',app.next_candidate,'Panel.Flat')
+    app.next_button.grid(row=0,column=1,sticky='ew',padx=(3,0))
+    app.manual_button=button(r,'4 угла вручную',app.start_manual,photo=True)
+    app.manual_button.grid(row=1,column=0,sticky='ew',padx=(0,3),pady=(5,0))
+    button(r,'Весь кадр',app.use_full_frame,tip='Взять весь исходный снимок без обрезки',
+           photo=True).grid(row=1,column=1,sticky='ew',padx=(3,0),pady=(5,0))
     r=row(geo,2)
-    button(r,'4 угла вручную',app.start_manual,photo=True).pack(side='left',expand=True,fill='x')
-    button(r,'↶ 90°',lambda:app.rotate(1),'Turn.Quiet','Повернуть только результат влево',photo=True).pack(side='left',padx=5)
-    button(r,'↷ 90°',lambda:app.rotate(-1),'Turn.Quiet','Повернуть только результат вправо',photo=True).pack(side='left')
-    r=row(geo,2)
-    button(r,'Весь кадр',app.use_full_frame,'Small.Quiet',photo=True).pack(side='right')
-    check(r,'Кривые края',app.curve_var,app._toggle_curves)
+    button(r,'↷ 90°',lambda:app.rotate(-1),'Turn.Quiet','Повернуть только результат вправо',photo=True).pack(side='right')
+    button(r,'↶ 90°',lambda:app.rotate(1),'Turn.Quiet','Повернуть только результат влево',photo=True).pack(side='right',padx=5)
+    app.curve_check=check(r,'Кривые края',app.curve_var,app._toggle_curves)
     r=row(geo,3)
     label(r,'Пропорции').pack(side='left',padx=(0,7))
     combo(r,app.ratio_var,list(ratios),app._geometry_changed,13).pack(fill='x',expand=True)
@@ -517,6 +588,9 @@ def build(app,ratios):
     app.ratio_var.trace_add('write',show_custom)
 
     light=group(edit,'Свет и цвет')
+    app.tone_reset=button(light.header,'Сброс',app.reset_tone,'Small.Quiet',
+                          'Вернуть контраст, яркость и ровный свет к исходным значениям. Фильтр ЧБ сохранится.')
+    app.tone_reset.pack(side='right')
     slider(light,'Контраст',app.contrast_var,60,150,app._tone_slider)
     slider(light,'Яркость',app.brightness_var,-60,60,app._tone_slider)
     slider(light,'Ровный свет',app.illumination_var,0,100,app._tone_slider)
@@ -542,10 +616,10 @@ def build(app,ratios):
         if key=='spots':app.spots_scale=scale
         hint(scale,description)
     r=row(tone,3)
-    app.light_preset=button(r,'Выцветшее фото',app.light_preset_apply,'Flat',photo=True)
+    app.light_preset=button(r,'Выцветшее фото',app.light_preset_apply,'Panel.Solid',photo=True)
     app.light_preset.pack(side='left',fill='x',expand=True)
-    button(r,'Сброс',app.reset_light,tip='Обнулить пять ползунков. Мазки сохранятся.',
-           photo=True).pack(side='right',padx=(6,0))
+    app.light_reset=button(r,'Сброс',app.reset_light,'Reset.Quiet','Обнулить пять ползунков. Мазки сохранятся.')
+    app.light_reset.pack(side='right',fill='y',padx=(6,0))
     local=group(lighting,'Местная коррекция')
     app.light_toggle=ttk.Checkbutton(local,text='Кисть света',variable=app.light_brush,
                                      command=app.toggle_light_brush)
@@ -576,7 +650,7 @@ def build(app,ratios):
     mixer=ttk.Frame(bw,padding=(12,4,12,0))
     mixer.pack(fill='x')
     r=row(mixer,1)
-    label(r,'МИКШЕР ЧБ','Section.').pack(side='left')
+    label(r,'Микшер ЧБ','Panel.').pack(side='left')
     app.bw_reset=button(r,'Сброс',app.reset_bw,'Small.Quiet','Вернуть силу фильтра на 100% и обнулить микшер')
     app.bw_reset.pack(side='right')
     app.mix_scales=[]
@@ -587,7 +661,7 @@ def build(app,ratios):
         scale.bind('<Double-Button-1>',lambda event,v=var:app.reset_bw(v))
 
     brush=group(repair,'Ручная ретушь')
-    button(brush,'Удалить объект  •  LaMa',app.smart_remove,'Flat',
+    button(brush,'Удалить объект  •  LaMa',app.smart_remove,'Panel.Solid',
            'Выбрать лассо и заполнение LaMa. Обведи объект и нажми «После».',photo=True).pack(fill='x',pady=2)
     app.tool_buttons={}
     for tools in [('Кисть','Лассо','Ластик'),('Штамп','Лечение')]:
@@ -628,8 +702,8 @@ def build(app,ratios):
     r=row(brush,3)
     button(r,'Другой метод',app.next_repair_method,'Small.Quiet',photo=True).pack(side='left',fill='x',expand=True)
     app.strokes_button=button(r,'Мазки',app.manage_strokes,'Small.Quiet','Посмотреть или удалить отдельные мазки')
-    app.strokes_button.pack(side='left',padx=3)
-    app.reset_repairs=button(r,'Сбросить',app.clear_repairs,'Small.Quiet','Удалить мазки, автоматическую маску и шумоподавление')
+    app.strokes_button.pack(side='left',padx=5)
+    app.reset_repairs=button(r,'Сбросить всё',app.clear_repairs,'Small.Quiet','Удалить мазки, автоматическую маску и шумоподавление')
     app.reset_repairs.pack(side='right')
 
     detect=group(clean,'Царапины и пыль')
@@ -642,31 +716,34 @@ def build(app,ratios):
     combo(r,app.protect_var,['Глаза и рот','Всё лицо','Выкл.'],width=13).pack(side='right')
     slider(detect,'Чувствительность',app.sensitivity_var,0,100)
     r=row(detect,2)
-    app.find_defects=button(r,'1. Найти дефекты',app.auto_scratch,'Flat')
+    app.find_defects=button(r,'Найти дефекты',app.auto_scratch,'Panel.Solid')
     app.find_defects.pack(side='left',fill='x',expand=True)
-    app.reset_defects=button(r,'Сброс',app.clear_auto,tip='Убрать только автоматическую маску')
-    app.reset_defects.pack(side='right',padx=(5,0))
-    app.apply_defects=button(detect,'2. Применить очистку',app.apply_auto,'Solid')
+    app.reset_defects=button(r,'Сброс',app.clear_auto,'Reset.Quiet','Убрать только автоматическую маску')
+    app.reset_defects.pack(side='right',fill='y',padx=(6,0))
+    app.apply_defects=button(detect,'Применить очистку',app.apply_auto,'Panel.Solid')
     app.apply_defects.pack(fill='x',pady=2)
     app.defect_note=label(detect,'','Muted.')
     app.defect_note.pack(anchor='w')
     noise=group(clean,'Шумоподавление • SCUNet')
     slider(noise,'Сила, %',app.noise_var,0,100)
     r=row(noise,2)
-    app.noise_apply=button(r,'Применить шумоподавление',app.apply_noise,'Small.Quiet')
+    app.noise_apply=button(r,'Применить шумоподавление',app.apply_noise,'Panel.Flat')
     app.noise_apply.pack(side='left',expand=True,fill='x')
-    app.noise_reset=button(r,'Сброс',lambda:app.apply_noise(0),'Small.Quiet','Отключить шумоподавление')
-    app.noise_reset.pack(side='right',padx=(5,0))
+    app.noise_reset=button(r,'Сброс',lambda:app.apply_noise(0),'Reset.Quiet','Отключить шумоподавление')
+    app.noise_reset.pack(side='right',fill='y',padx=(6,0))
     app.noise_note=label(noise,'','Muted.')
     app.noise_note.pack(anchor='w')
     ai=group(clean,'Локальная обработка')
-    app.ai_label=tk.StringVar(value='Модели ИИ установлены' if app.ai_lines_var.get() else 'Установить модели ИИ')
+    app.ai_label=tk.StringVar(value='Сведения о моделях ИИ' if app.ai_lines_var.get() else 'Установить модели ИИ')
     ttk.Button(ai,textvariable=app.ai_label,command=app.install_ai,style='Quiet.TButton').pack(fill='x')
 
 
     fade=group(finish,'Выцветший снимок')
     slider(fade,'Восстановить',app.fade_var,0,100,app._tone_slider)
-    button(fade,'Автоуровни',app.recover_faded,'Flat',photo=True).pack(fill='x',pady=3)
+    r=row(fade,3)
+    button(r,'Автоуровни',app.recover_faded,'Panel.Flat',photo=True).pack(side='left',fill='x',expand=True)
+    app.fade_reset=button(r,'Сброс',app.reset_fade,'Reset.Quiet','Отключить восстановление выцветшего снимка')
+    app.fade_reset.pack(side='right',fill='y',padx=(6,0))
     label(fade,'Свет и контраст. Действует и при\nобычном экспорте.','Muted.').pack(anchor='w',pady=2)
     final=group(finish,'ИИ-копия и экспорт всех')
     app.face_scale=slider(final,'Все лица, %',app.face_strength,0,100)
@@ -675,11 +752,13 @@ def build(app,ratios):
     check(final,'Раскрасить • DDColor',app.colorize_var)
     check(final,'Увеличить ×2 • Real-ESRGAN',app.upscale_var)
     label(final,'GFPGAN может изменить черты лица.\nНоль отключает восстановление.','Muted.').pack(anchor='w',pady=5)
-    button(final,'Просмотр и сохранение',app.finish_copy,'Flat',photo=True).pack(fill='x',pady=4)
+    app.finish_button=button(final,'Просмотр и сохранение',app.finish_copy,'Panel.Solid',
+                             'Выбери восстановление лиц, раскраску или увеличение, чтобы подготовить копию.')
+    app.finish_button.pack(fill='x',pady=4)
     label(final,'При первом запуске загрузятся\nтолько выбранные модели.','Muted.').pack(anchor='w',pady=2)
     glare=group(repair,'Блики')
     button(glare,'Добавить второй кадр',app.add_glare_photo,'Flat',photo=True).pack(fill='x',pady=2)
-    check(glare,'Применять второй кадр',app.glare_var,app._toggle_glare)
+    app.glare_check=check(glare,'Применять второй кадр',app.glare_var,app._toggle_glare)
 
 
     area=ttk.Frame(work)
@@ -697,7 +776,7 @@ def build(app,ratios):
             app.result_pane=pane
             zoom=combo(head,app.zoom_var,['Вписать','100%','200%'],app._draw_right,8)
             zoom.pack(side='right',padx=2)
-            hint(zoom,'Колесо меняет масштаб. Зажми среднюю кнопку мыши, чтобы двигать фото.')
+            hint(zoom,'Колесо меняет масштаб под курсором. Зажми среднюю кнопку мыши, чтобы двигать фото.')
             app.expand_button=button(head,'Развернуть',app.toggle_result,'Small.Quiet',
                                      'Скрыть или показать оригинал  ·  F6')
             app.expand_button.pack(side='right',padx=2)
