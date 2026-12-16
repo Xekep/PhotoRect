@@ -6,6 +6,7 @@ inpainting are NOT authentic archival data. Source files are never overwritten.
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 import light_tools
 from monochrome import MonoSettings, convert_color
 import os
@@ -421,34 +422,55 @@ def recover_faded(image, strength):
     return out
 
 
+class ToneCache:
+    """One immutable source and at most two bounded intermediates for one view."""
+    def __init__(self):
+        self.source=self.key=self.lit=self.color_key=self.colored=None
+
+
 def adjust_photo(image: np.ndarray, grayscale: bool | str | MonoSettings = False, contrast: float = 1.,
                  brightness: float = 0., illumination: float = 0., fade: float = 0.,
-                 light: dict | None = None) -> np.ndarray:
+                 light: dict | None = None, *, cache=None, region=None) -> np.ndarray | None:
+    # A region always uses global illumination statistics. A cold spatial stage
+    # returns None, so the UI can show a proxy while the native frame is prepared.
+    import color_tools
     original=image
-    options=light or {}
-    grade=options.get('grade',{})
-    if grade:
-        from grading import apply
-        # Keep the original high precision single LUT when there is no
-        # spatial correction between exposure and the output curves.
-        split=illumination or fade or any(options.get(k) for k in (*light_tools.CONTROLS,'brush'))
-        early={k:v for k,v in grade.items() if k in ('ev','warmth','tint')} if split else grade
-        image=apply(image,early)
-        grade={k:v for k,v in grade.items() if k not in early}
-    if illumination:
-        image = correct_illumination(image, illumination)
-    if fade:
-        image = recover_faded(image,fade)
-    if light:
-        if grayscale and light.get('spots'):
-            options=dict(light,spots=0)
-        image = light_tools.enhance(image, options)
-    if grade:
-        image=apply(image,grade)
+    opts=dict(light or {})
+    grade=dict(opts.pop('grade',{}))
+    grade.pop('auto',None)
+    color={k:grade.pop(k) for k in color_tools.COLOR if k in grade}
+    if grayscale:opts.pop('spots',None)
+    # Separate curves from global lighting, but keep one high precision LUT for
+    # exposure + curves when no spatial correction falls between them.
+    spatial=bool(illumination or fade or opts.get('brush') or any(opts.get(k) for k in light_tools.CONTROLS))
+    early={k:v for k,v in grade.items() if k in ('ev','warmth','tint')} if spatial else {}
+    curves={k:v for k,v in grade.items() if k not in early}
+    key=(illumination,fade,opts,early)
+    color_key=(curves,color)
+    valid=cache is not None and cache.source is original and key==cache.key
+    if region is not None:
+        if valid and cache.color_key==color_key and cache.colored is not None:
+            image=cache.colored[region]
+        elif valid and cache.lit is not None:
+            image=_color(cache.lit[region],curves,color)
+        elif spatial:
+            return None
+        else:
+            image=_color(original[region],curves,color)
+    elif valid and cache.color_key==color_key and cache.colored is not None:
+        image=cache.colored
+    else:
+        lit=cache.lit if valid and cache.lit is not None else _lighting(image,illumination,fade,opts,early)
+        image=_color(lit,curves,color)
+        if cache is not None and original.nbytes<=96*1024**2:
+            cache.source,cache.key=original,deepcopy(key)
+            cache.lit=lit
+            cache.color_key=deepcopy(color_key)
+            cache.colored=image if lit is original or image is lit or original.nbytes<=48*1024**2 else None
     if grayscale:
         image = convert_color(image, 'neutral' if grayscale is True else grayscale)
     if contrast == 1. and brightness == 0:
-        return image.copy() if image is original else image
+        return image.copy() if cache is None and image is original else image
     maxval = 65535. if image.dtype == np.uint16 else 255.
     factor = maxval / 255.
     result = np.empty_like(image)
@@ -458,6 +480,29 @@ def adjust_photo(image: np.ndarray, grayscale: bool | str | MonoSettings = False
         block += brightness*factor
         result[y:y+128] = np.clip(block,0,maxval)
     return result
+
+
+def _lighting(image,illumination,fade,options,early):
+    if early:
+        from grading import apply
+        image=apply(image,early)
+    if illumination:
+        image=correct_illumination(image,illumination)
+    if fade:
+        image=recover_faded(image,fade)
+    if options:
+        image=light_tools.enhance(image,options)
+    return image
+
+
+def _color(image,curves,color):
+    if curves:
+        from grading import apply
+        image=apply(image,curves)
+    if color:
+        from color_tools import mix
+        image=mix(image,color)
+    return image
 
 
 def suggest_scratch_mask(image: np.ndarray, sensitivity: int = 50) -> np.ndarray:

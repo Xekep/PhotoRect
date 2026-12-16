@@ -252,7 +252,9 @@ def refresh_theme(app):
             app.root.tk.call(popdown,'configure','-background',p.bg,'-foreground',p.ink,
                              '-selectbackground',p.inverse,'-selectforeground',p.on_inverse)
     if getattr(app,'folder',None):app.folder.refresh()
-    if hasattr(app,'grading'):app.grading.draw()
+    if hasattr(app,'grading'):
+        app.grading.draw()
+        app.grading.color.draw()
     draw_welcome(app)
 
 
@@ -564,7 +566,9 @@ def build(app,ratios):
             app.grading.cancel()
             if app.compare:app.view_repair('compare')
             elif app.grading.clip.get():app._draw_right()
-            if selected is lighting:app.root.after_idle(app.grading.draw)
+            if selected is lighting:
+                app.grading.sync()
+                app.root.after_idle(app.grading.draw)
     for col,(title,page) in enumerate((('Обработка',edit),('Свет',lighting),('ЧБ',bw),('Ретушь',repair),('Очистка',clean),('Финиш',finish))):
         page.grid(row=0,column=0,sticky='nsew')
         tab=ttk.Radiobutton(tabs,text=title,variable=app.tool_page,value=title,

@@ -794,6 +794,74 @@ with tempfile.TemporaryDirectory() as tmp:
         assert len(r.scan.states)==2 and r.scan.states[0]=='ready'
         r.strip.leave()
         wait()
+    # Auto edits regular controls. Manual offsets survive strength changes,
+    # previews and HSL remain scoped to a frame and round-trip through a project.
+    app.load_photo(str(Path(tmp)/'photo.png'))
+    wait()
+    app.use_full_frame()
+    app.tabs['Свет'].invoke()
+    panel=app.grading
+    panel.selector.set('Авто')
+    panel.switch()
+    c=panel.color
+    wait()
+    assert c.apply_button.winfo_ismapped()
+    c.modes.current(4)
+    c.apply_button.invoke()
+    wait()
+    assert app.color_mode=='scan' and app.working_preview.ndim==2
+    app.undo()
+    wait()
+    assert app.color_mode=='color' and 'auto' not in app.grade
+    c.modes.current(1)
+    c.apply_button.invoke()
+    wait()
+    assert app.grade['auto']['mode']=='faded'
+    def slide(key,value):
+        panel.checkpoint()
+        c.values[key].set(value)
+        c.slide(key)
+        app._tone_changed()
+        wait()
+    slide('ev',c.current()['ev']+2)
+    slide('strength',0)
+    assert c.current()['ev']==2
+    slide('strength',65)
+    panel.selector.set('HSL')
+    panel.switch()
+    c.select(2)
+    slide(0,20)
+    slide(1,-25)
+    slide(2,15)
+    assert app.grade['hsl'][2]==[20,-25,15]
+    panel.slot('B')
+    c.clear(True)
+    assert 'hsl' not in app.grade
+    panel.slot('A')
+    assert app.grade['hsl'][2]==[20,-25,15]
+    proj=Path(tmp)/'colour.photorect.json'
+    photo_core.save_project(proj,app._project_data(proj))
+    app.load_project_file(str(proj))
+    wait()
+    assert app.grade['auto']['strength']==65 and app.grade['hsl'][2]==[20,-25,15]
+    app.zoom_var.set('100%')
+    app.view_repair('after')
+    wait()
+    slide(2,28)
+    assert not app.worker_busy
+    area=np.s_[10:150,62:308]
+    visible=app.preview.crop(area,True)
+    np.testing.assert_array_equal(visible,app._plan(True).repaired(lambda _:None)[area])
+    # A pending full-frame job must not publish a stale setting after a new edit.
+    slide('ev',4)
+    slide('ev',1)
+    deadline=time.monotonic()+30
+    while app.full_repaired is None:
+        root.update()
+        time.sleep(.01)
+        assert time.monotonic()<deadline,app.status_var.get()
+    np.testing.assert_array_equal(app.full_repaired,photo_core.adjust_photo(app.full_rect,*app._tone()))
+    print('Auto, manual offsets, HSL, A/B, project, zoom and idle render OK')
     app.recovery.shutdown()
     print('Draft, undo/redo, manual frames, curves, variants and presets OK')
     root.destroy()

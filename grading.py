@@ -10,6 +10,8 @@ IDENTITY = [[0,0],[255,255]]
 def validate(data):
     if not isinstance(data,dict):
         raise ValueError('Некорректные параметры цвета.')
+    import color_tools
+    color_tools.validate(data)
     for name,(lo,hi,default) in RANGES.items():
         n = data.get(name,default)
         if type(n) is not int or not lo <= n <= hi:

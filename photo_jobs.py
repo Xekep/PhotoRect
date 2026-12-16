@@ -1,12 +1,13 @@
 """Worker-side operations. No access to Tk variables, widgets or the event loop."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from copy import copy
 from pathlib import Path
 import base64
 
 import cv2
 import numpy as np
 
-from photo_core import (adjust_photo, apply_repairs, composite_glare, fit_image,
+from photo_core import (ToneCache, adjust_photo, apply_repairs, composite_glare, fit_image,
                         is_valid_curves, is_valid_quad, load_rgb, photo_quad_candidates,
                         rectify)
 from border_detector import QuadProposal
@@ -149,6 +150,9 @@ class RenderPlan:
     filtered: np.ndarray | None = None  # SCUNet prediction at 100%, before blending
     restored: np.ndarray | None = None  # after repairs, before any colour correction
 
+    before_cache: ToneCache = field(default_factory=ToneCache)
+    after_cache: ToneCache = field(default_factory=ToneCache)
+
     def reuse(self, previous):
         # Plans hold detached strokes and immutable source, glare and mask arrays.
         # Only upstream dependencies decide whether a costly stage can be shared.
@@ -162,10 +166,12 @@ class RenderPlan:
                 self.glare is not None and any(not _same_pixels(x,y) for x,y in zip(self.glare,previous.glare))):
             return
         self.filtered = previous.filtered
+        self.before_cache = copy(previous.before_cache)
         if (self.noise == previous.noise and _same_pixels(self.mask,previous.mask) and
                 self.method == previous.method and self.radius == previous.radius and
                 self.strokes == previous.strokes):
             self.restored = previous.restored
+            self.after_cache = copy(previous.after_cache)
 
     def geometry(self, report):
         if self.rect is None:
@@ -179,16 +185,19 @@ class RenderPlan:
         report('Обработка бликов…')
         return composite_glare(image,*self.glare)
 
-    def grade(self, image, report):
+    def has_repairs(self):
+        return bool(self.noise or self.strokes or self.mask is not None or self.glare is not None)
+
+    def grade(self, image, report, cache=None):
         if self.tone in ((False,1.,0,0.),(False,1.,0,0.,0.)):
             return image
         report('Коррекция света и цвета…')
-        return adjust_photo(image,*self.tone)
+        return adjust_photo(image,*self.tone,cache=cache)
 
     def adjusted(self, report):
         # The Before/Mask view never requires neural inference.
         if self.base is None:
-            self.base=self.grade(self.original(report),report)
+            self.base=self.grade(self.original(report),report,self.before_cache)
         return self.base
 
     def restore(self, report):
@@ -209,6 +218,6 @@ class RenderPlan:
         return image
 
     def repaired(self,report):
-        if not self.noise and not self.strokes and self.mask is None and self.glare is None:
+        if not self.has_repairs():
             return self.adjusted(report)
-        return self.grade(self.restore(report),report)
+        return self.grade(self.restore(report),report,self.after_cache)

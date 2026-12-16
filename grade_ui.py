@@ -41,14 +41,18 @@ class GradePanel:
         self.clip = tk.BooleanVar(value=False)
         self.sliders = {}
         self.named = {}
-        self.selector = tk.StringVar(value='Свет и детали')
+        self.selector = tk.StringVar(value='Авто')
         nav = ttk.Frame(parent,padding=(6,5))
         nav.pack(fill='x')
         self.basic = ttk.Frame(parent)
         self.advanced = ttk.Frame(parent,padding=(9,0))
-        self.basic.pack(fill='both',expand=True)
-        for label in ('Свет и детали','Кривая и цвет'):
-            ttk.Radiobutton(nav,text=label,value=label,variable=self.selector,
+        from color_ui import ColorPanel
+        self.color=ColorPanel(self,parent,button,hint)
+        self.pages={'Авто':self.color.auto,'Свет и детали':self.basic,
+                    'Кривая и цвет':self.advanced,'HSL':self.color.mixer}
+        self.color.auto.pack(fill='both',expand=True)
+        for key,label in zip(self.pages,('Авто','Свет','Кривая','HSL')):
+            ttk.Radiobutton(nav,text=label,value=key,variable=self.selector,
                 style='Page.Tab.TRadiobutton',command=self.switch).pack(side='left',expand=True,fill='x')
         def row():
             r = ttk.Frame(self.advanced)
@@ -112,9 +116,9 @@ class GradePanel:
 
     def switch(self):
         advanced = self.selector.get()=='Кривая и цвет'
-        old,new = (self.basic,self.advanced) if advanced else (self.advanced,self.basic)
-        old.pack_forget()
-        new.pack(fill='both',expand=True)
+        for page in self.pages.values():page.pack_forget()
+        self.pages[self.selector.get()].pack(fill='both',expand=True)
+        self.sync()
         self.cancel()
         if advanced:
             self.read_presets()
@@ -129,6 +133,7 @@ class GradePanel:
         return a.src_full is not None and not a.worker_busy and not a.side_editor
 
     def sync(self):
+        self.color.sync()
         a=self.app
         for k,(var,label) in self.sliders.items():
             v=a.grade.get(k,grading.RANGES[k][2])
@@ -157,7 +162,9 @@ class GradePanel:
         if not self.ready():return
         self.checkpoint()
         if curve:self.app.grade.pop(self.channel.get(),None)
-        else:self.app.grade={}
+        else:
+            for key in (*grading.CHANNELS,*grading.RANGES):
+                self.app.grade.pop(key,None)
         self.sync()
         self.app._tone_changed()
 
@@ -225,7 +232,7 @@ class GradePanel:
         pts[i]=[x,y]
         self.draw()
         self.hover(event)
-        if self.app.zoom_var.get()=='Вписать':self.app._tone_slider()
+        self.app._tone_slider()
 
     def release(self,event):
         if self.drag is not None:

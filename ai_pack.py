@@ -1,4 +1,7 @@
 """Optional, versioned local inference environment, separate from the editor."""
+import atexit
+import threading
+from collections import deque
 import hashlib
 import platform
 import sys
@@ -205,32 +208,90 @@ def install_extra(mode,report):
             (tmp/name).replace(root/name)
 
 
-def run_worker(root, mode, tmp, report):
-    # Pass paths only to the bundled script. Never run a script from a photo project.
-    cmd = [str(interpreter(root)), '-I', '-u', str(HERE/'ai_worker.py'), mode, str(tmp)]
+def _launch(root, *args):
+    cmd = [str(interpreter(root)), '-I', '-u', str(HERE/'ai_worker.py'), *args]
     env=os.environ.copy()
     if sys.platform=='linux' and getattr(sys,'frozen',False):
         env.pop('LD_LIBRARY_PATH',None)
         if 'LD_LIBRARY_PATH_ORIG' in env:
             env['LD_LIBRARY_PATH']=env['LD_LIBRARY_PATH_ORIG']
-    with subprocess.Popen(cmd, cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                          encoding='utf8', errors='replace', creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0)) as proc:
-        try:
-            lines = []
-            for line in proc.stdout:
-                if line.startswith('>'):
-                    status=line[1:].strip()
-                    for name,label in [('noise','Шумоподавление'),('lama','LaMa'),('scratch','Поиск царапин')]:
-                        if status.startswith(name+' /'):
-                            status=label+status[len(name):].replace(' of ',' из ')
-                    report(status)
-                else:
-                    lines.append(line.strip())
-            if proc.wait():
-                raise ValueError('Ошибка модуля ИИ. '+' '.join(lines[-3:])[-550:])
+    return subprocess.Popen(cmd,cwd=root,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT,encoding='utf8',errors='replace',
+                            creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+
+
+def _read(proc,report,once=False):
+    lines=deque(maxlen=3)
+    for line in proc.stdout:
+        if not once and line.strip()=='@done':return
+        if line.startswith('>'):
+            status=line[1:].strip()
+            for name,label in [('noise','Шумоподавление'),('lama','LaMa'),('scratch','Поиск царапин')]:
+                if status.startswith(name+' /'):
+                    status=label+status[len(name):].replace(' of ',' из ')
+            report(status)
+        else:
+            lines.append(line.strip())
+    if proc.wait() or not once:
+        raise ValueError('Ошибка модуля ИИ. '+' '.join(lines)[-550:])
+
+
+class Worker:
+    """Serialize inference. Drop the model and its runtime after two idle minutes."""
+    def __init__(self):
+        self.lock=threading.Lock()
+        self.proc=self.root=self.timer=None
+
+    def _stop(self):
+        if self.timer:self.timer.cancel()
+        if self.proc is not None:
+            p=self.proc
+            if p.poll() is None:p.kill()
+            p.wait()
+            p.stdout.close()
+            p.stdin.close()
+        self.proc=self.root=self.timer=None
+
+    def close(self):
+        with self.lock:
+            self._stop()
+
+    def _expire(self):
+        with self.lock:
+            if self.timer is threading.current_thread():
+                self._stop()
+
+    def run(self,root,mode,tmp,report):
+        with self.lock:
+            if self.timer:self.timer.cancel()
+            try:
+                if self.root!=root or self.proc is None or self.proc.poll() is not None:
+                    self._stop()
+                    self.proc=_launch(root,'serve')
+                    self.root=root
+                self.proc.stdin.write(json.dumps([mode,str(tmp.resolve())])+'\n')
+                self.proc.stdin.flush()
+                _read(self.proc,report)
+            except BaseException:
+                self._stop()
+                raise
+            self.timer=threading.Timer(120,self._expire)
+            self.timer.daemon=True
+            self.timer.start()
+
+
+worker=Worker()
+atexit.register(worker.close)
+
+
+def run_worker(root,mode,tmp,report):
+    if mode!='check':
+        return worker.run(root,mode,tmp,report)
+    # An installer must be able to rename its temporary environment immediately.
+    with _launch(root,mode,str(tmp)) as proc:
+        try:_read(proc,report,once=True)
         finally:
-            if proc.poll() is None:
-                proc.kill()
+            if proc.poll() is None:proc.kill()
 
 
 def infer(mode, image, report, mask=None):

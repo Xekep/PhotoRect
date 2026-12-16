@@ -136,6 +136,10 @@ def smoke():
         app.noise_var.set(60)
         assert '35%' in app.noise_note.cget('text') and app._plan(export=True).noise==35
         prediction=app.filtered
+        worker=ai_pack.worker.proc
+        repeated=ai_pack.infer('noise',app.full_rect,lambda _:None)
+        np.testing.assert_array_equal(repeated,prediction)
+        assert ai_pack.worker.proc is worker
         app.apply_noise()
         wait()
         assert app.noise_level==60 and app.filtered is prediction
@@ -158,6 +162,8 @@ def smoke():
         assert load_rgb(out).ndim==2
         assert np.array_equal(load_rgb(src),pixels)
         print('AI GUI OK • lasso, LaMa, split, export, healing, mask, cancel, SCUNet')
+    ai_pack.worker.close()
+    assert worker.poll() is not None
     root.destroy()
     ui_temp.cleanup()
 

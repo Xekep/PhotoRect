@@ -33,6 +33,8 @@ from photo_core import (
 
 from version import VERSION
 import studio_ui
+from preview import Preview
+from photo_core import ToneCache
 from review_ui import FolderController
 import retouch
 import ai_pack
@@ -145,6 +147,8 @@ class PhotoRectApp:
         self.noise_level = 0
         self._stages = None
         self._preview_input = None
+        self._fit_before,self._fit_after=ToneCache(),ToneCache()
+        self.preview=Preview(self)
         self.expanded = False
         self.compare = False
         self.divider = .5
@@ -234,6 +238,8 @@ class PhotoRectApp:
         self.folder.flush_then(self._close_saved)
 
     def _close_saved(self):
+        self.preview.cancel()
+        ai_pack.worker.close()
         self.folder.detach()
         self.recovery.shutdown()
         if self._pref_job is not None:
@@ -244,6 +250,7 @@ class PhotoRectApp:
     def _run(self, title, work, finish, cancellable=False):
         """Serialize jobs. Only the UI poller touches Tk or commits results."""
         if self.worker_busy:return
+        self.preview.cancel()
         self.worker_busy=True
         self.cancel_job.clear()
         if cancellable:self.stop_button.pack(side='right',padx=6)
@@ -297,6 +304,7 @@ class PhotoRectApp:
                             return
                         raise ValueError(value)
                     finish(value)
+                    if self.preview.provisional and not self.worker_busy:self._draw_right()
                 except Exception as exc:
                     self.status_var.set('Операция не завершена.')
                     messagebox.showerror(title,str(exc),parent=self.root)
@@ -351,6 +359,7 @@ class PhotoRectApp:
 
     def _commit_render(self,plan,result):
         # Keep just one frame. No cached image is attached to an undo/project record.
+        self.preview.cancel()
         self.full_rect,self.full_base=plan.rect,plan.base
         self._stages=replace(plan,base=None)
         self._preview_input=None
@@ -381,6 +390,7 @@ class PhotoRectApp:
                 self._commit_render(plan,result)
             else:
                 self.full_rect,self.full_base=plan.rect,plan.base
+                self._stages=replace(plan,base=None)
             self._draw_right(anchor)
         self._run('Реставрация' if repaired else 'Увеличение',work,finish,repaired)
 
@@ -758,6 +768,8 @@ class PhotoRectApp:
             self._invalidate_geometry()
 
     def _invalidate_geometry(self):
+        self.preview.cancel()
+        self._fit_before,self._fit_after=ToneCache(),ToneCache()
         self._preview_limit=None
         self._clear_size()
         self._set_face_levels([])
@@ -770,7 +782,8 @@ class PhotoRectApp:
         self.approve_auto_var.set(False)
         self.glare_enabled=False;self.glare_aligned=None;self.glare_mask=None
 
-    def _invalidate_tone(self):
+    def _invalidate_tone(self,drag=False):
+        self.preview.cancel(keep_quick=drag)
         # Colour is downstream of the mask, SCUNet and the repair engine.
         self._clear_size()
         self.full_base=self.full_repaired=self.preview_repaired=None
@@ -785,7 +798,7 @@ class PhotoRectApp:
                 self.corrected_preview=rectify(self.src_work,self.quad,self._ratio(),width_limit=limit,curves=self.curves)
                 self._preview_limit=limit
                 studio_ui.refresh_looks(self)
-            self.working_preview=adjust_photo(self.corrected_preview,*tone)
+            self.working_preview=adjust_photo(self.corrected_preview,*tone,cache=self._fit_before)
             if self.preview_repaired is not None and self.preview_repaired.shape[:2]!=self.working_preview.shape[:2]:
                 self.preview_repaired=None
             self.last_ratio=(self.ratio_var.get(),self.custom_w.get(),self.custom_h.get())
@@ -882,19 +895,25 @@ class PhotoRectApp:
 
     def _tone_slider(self,*args):
         if self.src_full is None or self.worker_busy:return
-        self._invalidate_tone()
+        self._invalidate_tone(drag=True)
+        self.preview.drag()
         if self.preview_job is not None:self.root.after_cancel(self.preview_job)
-        self.preview_job=self.root.after(90,self._tone_changed)
+        self.preview_job=self.root.after(135,self._tone_changed)
 
     def _tone_changed(self):
         if self.src_full is None:return
         if self.worker_busy:
             self.preview_job=self.root.after(100,self._tone_changed)
             return
+        if self.preview_job is not None:self.root.after_cancel(self.preview_job)
         self.preview_job=None
-        self._invalidate_tone();self._recompute_preview(tone_only=True)
+        self._invalidate_tone()
+        self._recompute_preview(tone_only=True)
+        if not self.worker_busy:self.preview.schedule()
 
     def _invalidate_repair(self):
+        self.preview.cancel()
+        self._fit_after=ToneCache()
         self.full_repaired=self.preview_repaired=self._preview_input=None
 
     def _repair_changed(self):
@@ -1675,7 +1694,7 @@ class PhotoRectApp:
         if plan.restored is not None or self._preview_input is not None:
             if self._preview_input is None:
                 self._preview_input=cv2.resize(plan.restored,size,interpolation=cv2.INTER_AREA)
-            self.preview_repaired=plan.grade(self._preview_input,lambda _:None)
+            self.preview_repaired=plan.grade(self._preview_input,lambda _:None,self._fit_after)
             if plan.restored is not None and plan.restored.shape[:2]==arr.shape[:2]:
                 self.full_repaired=self.preview_repaired
             return self.preview_repaired
@@ -1731,6 +1750,7 @@ class PhotoRectApp:
         self._sync_panel()
         self.remove_light.state(['!disabled' if self.light_strokes else 'disabled'])
         c=self.right_canvas;c.delete('all')
+        self.preview.provisional=False
         if self.working_preview is None:
             self.right_mapping=None
             c.create_text(c.winfo_width()/2,c.winfo_height()/2,
@@ -1757,18 +1777,19 @@ class PhotoRectApp:
                     self._fit_canvas(c,display_rgb(rotate_result(self.working_preview,self.rotate_count)),'right')
                     return
                 need_before=not repaired or (self.compare and not self._compare_original())
-                if (need_before and self.full_base is None) or (repaired and self.full_repaired is None):
+                missing=(need_before and self.full_base is None) or (repaired and self.full_repaired is None)
+                if missing and not self.preview.can_crop(repaired):
                     self._prepare_zoom(repaired,anchor)
                     return
-                base=self.full_base if need_before else self.full_repaired
+                base=self.full_rect
                 h,w=rotate_result(base,self.rotate_count).shape[:2]
                 cw,ch=c.winfo_width(),c.winfo_height()
                 zoom=2 if self.zoom_var.get()=='200%' else 1
                 x0,y0,sx,sy,tw,th,self.zoom_center=zoom_viewport(
                     (w,h),(cw,ch),zoom,self.zoom_center,anchor)
                 x,y,rw,rh=result_viewport(base.shape,(sx,sy,tw,th),self.rotate_count)
-                raw=self.full_repaired if repaired else base
-                crop=display_rgb(rotate_result(raw[y:y+rh,x:x+rw],self.rotate_count))
+                region=np.s_[y:y+rh,x:x+rw]
+                crop=display_rgb(rotate_result(self.preview.crop(region,repaired),self.rotate_count))
                 if self.show_mask_var.get():
                     auto=self.auto_mask_full[y:y+rh,x:x+rw] if (
                         self.auto_mask_enabled and self.auto_mask_full is not None) else None
@@ -1782,8 +1803,9 @@ class PhotoRectApp:
                 if self.compare:
                     cut=round(tw*self.divider)
                     crop=crop.copy()
-                    original=self._before_tone(False) if self._compare_original() else base
-                    before=display_rgb(rotate_result(original[y:y+rh,x:x+rw],self.rotate_count))
+                    original=(self._before_tone(False)[region] if self._compare_original()
+                              else self.preview.crop(region,False))
+                    before=display_rgb(rotate_result(original,self.rotate_count))
                     crop[:,:cut]=before[:,:cut]
                 if self.grading.enabled() and self.grading.clip.get():
                     from grading import clipping
@@ -1792,6 +1814,13 @@ class PhotoRectApp:
                 out=ImageTk.PhotoImage(Image.fromarray(crop).resize((dw,dh),Image.Resampling.NEAREST),master=self.root)
                 c.create_image(x0,y0,anchor='nw',image=out)
                 self.right_image=out
+                if self.preview.provisional:
+                    badge=c.create_text(18,16,text='Предпросмотр • уточняю…',anchor='nw',
+                                        fill=self.palette.ink,font=(self.root.medium,-12))
+                    left,top,right,bottom=c.bbox(badge)
+                    bg=c.create_rectangle(left-7,top-4,right+7,bottom+4,
+                                          fill=self.palette.bg,outline=self.palette.line)
+                    c.tag_lower(bg,badge)
                 self.right_mapping=(x0,y0,float(zoom),sx,sy,w,h)
             if self.grading.enabled():
                 self.grading.draw()
@@ -2052,6 +2081,7 @@ class PhotoRectApp:
             return
         self._remember()
         self.glare_enabled=self.glare_var.get()
+        self.preview.cancel()
         self._stages=self._preview_input=self.full_base=self.full_repaired=self.preview_repaired=None
         self._draw_right()
 

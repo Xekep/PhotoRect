@@ -1,6 +1,8 @@
 """Runs only in the optional PyTorch environment. Input and output are local arrays."""
 from pathlib import Path
 import sys
+import json
+import gc
 
 import numpy as np
 import torch
@@ -118,14 +120,52 @@ def tiles(shape, mask, step, margin):
             yield core,region,center
 
 
-def enhance(mode,folder,device):
-    sys.path.insert(0,str(Path('extras-1').resolve()))
+_model = None
+_registered = False
+
+
+def release():
+    global _model
+    _model = None
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def model(mode,device):
+    # Keep only one model alive. Never retain tensors belonging to a photo.
+    global _model
+    if _model is not None:
+        if _model[:2] == (mode,device):
+            return _model[2]
+        release()
+    if mode=='lama':
+        net=torch.jit.load('big-lama.pt',map_location=device).eval()
+    elif mode=='noise':
+        net=denoiser(device)
+    elif mode=='scratch':
+        net=scratch_detector(device)
+    else:
+        net=extra(mode,device)
+    _model=(mode,device,net)
+    return net
+
+
+def extra(mode,device):
+    global _registered
+    directory=str(Path('extras-1').resolve())
+    if directory not in sys.path:sys.path.insert(0,directory)
     from spandrel import ModelLoader
-    if mode=='ddcolor':
+    if mode=='ddcolor' and not _registered:
         import spandrel_extra_arches
         spandrel_extra_arches.install()
+        _registered=True
+    return ModelLoader().load_from_file(mode+'.pth').eval().to(device)
+
+
+def enhance(mode,folder,device):
     print('>'+mode+' / '+device)
-    net=ModelLoader().load_from_file(mode+'.pth').eval().to(device)
+    net=model(mode,device)
     src=np.load(folder/'input.npy',mmap_mode='r')
     maximum=np.iinfo(src.dtype).max
 
@@ -177,16 +217,14 @@ def process(mode, folder, device):
     src = np.load(folder/'input.npy',mmap_mode='r')
     out = np.lib.format.open_memmap(folder/'output.npy',mode='w+',dtype=src.dtype,shape=src.shape)
     mask = None
+    net = model(mode,device)
     if mode=='lama':
-        net = torch.jit.load('big-lama.pt',map_location=device).eval()
         mask = np.load(folder/'mask.npy',mmap_mode='r')
         out[:] = src
         step,margin = 640,128
     elif mode=='noise':
-        net = denoiser(device)
         step,margin = 384,64
     else:
-        net = scratch_detector(device)
         step,margin = 512,64
     if mask is not None and max(src.shape[:2])<=step+2*margin:
         step = max(src.shape[:2])
@@ -204,7 +242,10 @@ def process(mode, folder, device):
         x = F.pad(x,pad,'replicate')
         if mask is not None:
             m = torch.from_numpy(mask[region].astype(np.float32)).to(device)[None,None]
-            y = net(x,F.pad((m>0).float(),pad,'replicate'))
+            # Variable crops make TorchScript's second-call graph specialization
+            # much slower than the inference itself.
+            with torch.jit.optimized_execution(False):
+                y = net(x,F.pad((m>0).float(),pad,'replicate'))
         else:
             y = net(x)
         if src.ndim==2 and y.size(1)==3:
@@ -223,11 +264,22 @@ def process(mode, folder, device):
     out.flush()
 
 
-if __name__=='__main__':
-    torch.set_num_threads(min(8,torch.get_num_threads()))
-    operation,tmp = sys.argv[1:]
+def run(operation,tmp):
     try:
         process(operation,Path(tmp),'cuda' if torch.cuda.is_available() else 'cpu')
+        return
     except torch.cuda.OutOfMemoryError:
         print('>GPU memory full / CPU')
-        process(operation,Path(tmp),'cpu')
+    release()
+    process(operation,Path(tmp),'cpu')
+
+
+if __name__=='__main__':
+    torch.set_num_threads(min(8,torch.get_num_threads()))
+    if sys.argv[1:] == ['serve']:
+        for line in sys.stdin:
+            operation,tmp=json.loads(line)
+            run(operation,tmp)
+            print('@done',flush=True)
+    else:
+        run(*sys.argv[1:])
