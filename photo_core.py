@@ -65,14 +65,20 @@ def load_rgb(path: str | Path) -> np.ndarray:
     with path.open('rb') as stream:
         predictive = _jpeg_frame(stream) == b'\xc3'
     orientation = 1
+    direct = predictive
     if not predictive:
         with Image.open(path) as im:
             check_size(*im.size)
             orientation = int(im.getexif().get(274, 1))
+            direct = im.format=='JPEG' and im.mode in ('RGB','L')
     raw = np.fromfile(path, dtype=np.uint8)
-    if predictive:
-        arr = imagecodecs.jpeg_decode(raw)
-    else:
+    if direct:
+        try:
+            arr = imagecodecs.jpeg_decode(raw)
+        except (ValueError,RuntimeError):
+            if predictive:raise
+            direct = False
+    if not direct:
         arr = cv2.imdecode(raw, cv2.IMREAD_UNCHANGED)
         if arr is None:
             raise ValueError('Файл повреждён или формат не поддерживается.')
@@ -80,7 +86,7 @@ def load_rgb(path: str | Path) -> np.ndarray:
     check_size(arr.shape[1], arr.shape[0])
     if arr.dtype not in (np.uint8, np.uint16):
         raise ValueError('Поддерживаются изображения с глубиной 8/16 бит.')
-    if arr.ndim == 3 and not predictive:
+    if arr.ndim == 3 and not direct:
         if arr.shape[2] == 4:
             maximum = np.iinfo(arr.dtype).max
             opaque = np.empty(arr.shape[:2]+(3,), arr.dtype)
@@ -90,7 +96,10 @@ def load_rgb(path: str | Path) -> np.ndarray:
                 opaque[y:y+128] = np.rint(part[...,2::-1]*a + maximum*(1-a))
             arr = opaque
         else:
-            arr = cv2.cvtColor(arr, cv2.COLOR_BGR2RGB)
+            # Bound the temporary BGR conversion even on a 250 MP scan.
+            for y in range(0,len(arr),128):
+                tile=arr[y:y+128]
+                tile[...] = cv2.cvtColor(tile,cv2.COLOR_BGR2RGB)
     if orientation == 2:
         arr = arr[:,::-1]
     elif orientation == 3:
@@ -115,7 +124,7 @@ def _check_extension(path, mode):
         raise ValueError('Расширение файла не совпадает с выбранным форматом.')
 
 
-def encode_image(image, mode, quality=95):
+def encode_image(image, mode, quality=95, *, source=None, turns=0):
     """Return the actual encoded buffer for both size measurement and saving."""
     ext = FORMATS[mode][1]
     if mode == 'jpeg' and (type(quality) is not int or not 1 <= quality <= 100):
@@ -139,6 +148,9 @@ def encode_image(image, mode, quality=95):
         success, packed = cv2.imencode(ext,data,params[mode])
         if not success:
             raise IOError('Не удалось закодировать изображение.')
+    if source is not None:
+        from scan_metadata import attach
+        return attach(packed,image,mode,source,turns)
     return packed
 
 
@@ -155,9 +167,9 @@ def save_encoded(path, packed, mode):
         Path(temporary.name).unlink(missing_ok=True)
 
 
-def export_image(path, image, mode, quality=95):
+def export_image(path, image, mode, quality=95, *, source=None, turns=0):
     _check_extension(path, mode)
-    packed = encode_image(image, mode, quality)
+    packed = encode_image(image, mode, quality, source=source, turns=turns)
     save_encoded(path, packed, mode)
     return len(packed)
 
@@ -412,6 +424,10 @@ def recover_faded(image, strength):
 def adjust_photo(image: np.ndarray, grayscale: bool | str | MonoSettings = False, contrast: float = 1.,
                  brightness: float = 0., illumination: float = 0., fade: float = 0.,
                  light: dict | None = None) -> np.ndarray:
+    original=image
+    if light and light.get('grade'):
+        from grading import apply
+        image = apply(image,light['grade'])
     if grayscale:
         image = convert_color(image, 'neutral' if grayscale is True else grayscale)
     if illumination:
@@ -421,7 +437,7 @@ def adjust_photo(image: np.ndarray, grayscale: bool | str | MonoSettings = False
     if light:
         image = light_tools.enhance(image, light)
     if contrast == 1. and brightness == 0:
-        return image.copy()
+        return image.copy() if image is original else image
     maxval = 65535. if image.dtype == np.uint16 else 255.
     factor = maxval / 255.
     result = np.empty_like(image)
@@ -719,12 +735,21 @@ def composite_glare(base: np.ndarray, aligned: np.ndarray, mask: np.ndarray,
 
 def save_project(path: str | Path, data: dict[str,Any]) -> None:
     path = Path(path)
-    path.write_text(json.dumps(data,ensure_ascii=False,indent=2),encoding='utf-8')
+    temporary = tempfile.NamedTemporaryFile(dir=path.parent, mode='w', encoding='utf-8', delete=False)
+    try:
+        with temporary:
+            json.dump(data, temporary, ensure_ascii=False, indent=2)
+        os.replace(temporary.name, path)
+    finally:
+        Path(temporary.name).unlink(missing_ok=True)
 
 
 def load_project(path: str | Path) -> dict[str,Any]:
     path = Path(path)
-    obj = json.loads(path.read_text(encoding='utf-8'))
+    return validate_project(json.loads(path.read_text(encoding='utf-8')))
+
+
+def validate_project(obj):
     if not isinstance(obj,dict) or obj.get('version') != 2:
         raise ValueError('Неизвестный формат проекта.')
     frames=obj.get('scan_frames',[])
@@ -744,6 +769,12 @@ def _validate_edits(obj):
         raise ValueError('Некорректные правки фотографии.')
     MonoSettings.from_project(obj)
     light_tools.validate(obj.get('light',{}))
+    variants=obj.get('variants',{})
+    if not isinstance(variants,dict) or set(variants)-{'A','B','C'} or obj.get('variant','A') not in ('A','B','C'):
+        raise ValueError('Неверные варианты обработки.')
+    if variants:
+        from grade_ui import validate_look
+        for look in variants.values():validate_look(look)
     faces=obj.get('face_levels',[])
     if (not isinstance(faces,list) or len(faces)>500 or any(
             not isinstance(row,list) or len(row)!=3 or

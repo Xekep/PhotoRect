@@ -33,6 +33,7 @@ from photo_core import (
 
 from version import VERSION
 import studio_ui
+from review_ui import FolderController
 import retouch
 import ai_pack
 import restoration
@@ -120,6 +121,11 @@ class PhotoRectApp:
         self.fade_var = tk.IntVar(value=0)
         self.light_vars = {key:tk.IntVar(value=0) for key in light_tools.CONTROLS}
         self.light_strokes = []
+        self.grade={}
+        self.variant='A'
+        self.variants={}
+        self.adding_frame=False
+        self.redo_stack=[]
         self.light_brush = tk.BooleanVar(value=False)
         self.light_radius = tk.IntVar(value=8)
         self.light_amount = tk.IntVar(value=-20)
@@ -153,7 +159,11 @@ class PhotoRectApp:
         self.glare_var = tk.BooleanVar(value=False)
         self.status_var = tk.StringVar(value='Открыть фото   Ctrl+O       Экспорт   Ctrl+S       Отменить   Ctrl+Z')
 
+        self.folder=None
         self._build()
+        self.folder=FolderController(self)
+        from recovery import Recovery
+        self.recovery=Recovery(self)
         self._set_color_mode('color')
         self.noise_var.trace_add('write',lambda *_:self._sync_noise_ui())
         for var in (self.contrast_var,self.brightness_var,self.illumination_var,self.fade_var,
@@ -180,8 +190,11 @@ class PhotoRectApp:
             root.bind('<Command-s>',lambda e:self.save_image())
             root.bind('<Command-Shift-S>',lambda e:self.save_project_dialog())
             root.bind('<Command-z>',lambda e:self.undo())
-        root.bind('<Escape>',lambda e:self.side_action('cancel'))
-        root.bind('<Return>',lambda e:self.side_action('accept'))
+        root.bind('<Escape>',lambda e:self.cancel_mode())
+        root.bind('<Control-y>',lambda e:self.redo())
+        root.bind('<Control-Shift-Z>',lambda e:self.redo())
+        if sys.platform=='darwin':root.bind('<Command-Shift-Z>',lambda e:self.redo())
+        root.bind('<Return>',self.folder.enter)
         root.after(150,self._draw_both)
 
     def _build(self):
@@ -217,6 +230,11 @@ class PhotoRectApp:
         if self.worker_busy:
             self.status_var.set('Дождись завершения операции перед закрытием.')
             return
+        self.folder.flush_then(self._close_saved)
+
+    def _close_saved(self):
+        self.folder.detach()
+        self.recovery.shutdown()
         if self._pref_job is not None:
             self.root.after_cancel(self._pref_job)
             self._persist_format()
@@ -288,12 +306,16 @@ class PhotoRectApp:
 
     def _light_data(self):
         data={k:v.get() for k,v in self.light_vars.items() if v.get()}
+        if self.grade:data['grade']=copy.deepcopy(self.grade)
         if self.light_strokes:data['brush']=copy.deepcopy(self.light_strokes)
         return data
 
     def _load_light(self,data):
         for k,var in self.light_vars.items():var.set(data.get(k,0))
         self.light_strokes=copy.deepcopy(data.get('brush',[]))
+        self.grade=copy.deepcopy(data.get('grade',{}))
+        self.grading.cancel()
+        self.grading.sync()
 
     def _mono_settings(self):
         return MonoSettings(self.color_mode,self.bw_strength.get(),tuple(v.get() for v in self.bw_mix))
@@ -364,11 +386,16 @@ class PhotoRectApp:
 
     def load_photo(self,path):
         if self.worker_busy:return
+        self.folder.flush_then(lambda:self._open_image(path))
+
+    def _open_image(self,path):
         def finish(result):
             src,small,(candidates,turns)=result
+            self.folder.detach()
             self._install_source(path,src,small)
             note=self._detect_corners(candidates)
             self.result_turns=turns
+            self.recovery.reset()
             aligned=sum(item.original is not None for item in candidates)
             if turns:note+=f' Поворот по лицам • {len(turns)}.'
             if aligned:note+=f' По прямому углу • {aligned}.'
@@ -391,6 +418,8 @@ class PhotoRectApp:
         self.result_turns={}
         self.legacy_rotation=0
         self.undo_stack=[]
+        self.redo_stack=[]
+        self.adding_frame=False
         self.border_candidates=[]
         self._sync_actions()
         self.scan_edits={}
@@ -431,7 +460,7 @@ class PhotoRectApp:
                     bw_strength=self.bw_strength.get(),bw_mix=[v.get() for v in self.bw_mix],
                     contrast=self.contrast_var.get(),brightness=self.brightness_var.get(),
                     illumination=self.illumination_var.get(),fade=self.fade_var.get(),
-                    light=self._light_data(),face_levels=copy.deepcopy(self.face_levels),
+                    light=self._light_data(),variant=self.variant,variants=copy.deepcopy(self.variants),face_levels=copy.deepcopy(self.face_levels),
                     face_strength=self.face_strength.get(),colorize=self.colorize_var.get(),
                     upscale=self.upscale_var.get(),auto=self.auto_mask_enabled,
                     auto_approved=self.approve_auto_var.get(),sensitivity=self.sensitivity_var.get(),
@@ -457,6 +486,8 @@ class PhotoRectApp:
         self.brightness_var.set(data.get('brightness',0))
         self.illumination_var.set(data.get('illumination',0))
         self.fade_var.set(data.get('fade',0))
+        self.variant=data.get('variant','A')
+        self.variants=copy.deepcopy(data.get('variants',{}))
         self._load_light(data.get('light',{}))
         self.light_brush.set(False)
         self._set_face_levels(copy.deepcopy(data.get('face_levels',[])))
@@ -493,32 +524,155 @@ class PhotoRectApp:
 
     def _remember(self,keep_sides=False,snapshot=None):
         self._clear_size()
+        self.redo_stack.clear()
         if self.side_editor and not keep_sides:self.side_editor.leave()
         if self.src_full is not None:
-            self.undo_stack.append(self._snapshot() if snapshot is None else snapshot)
+            saved=self._snapshot() if snapshot is None else snapshot
+            if self.folder.active and self._is_scan() and not saved.get('layout'):
+                saved['scan_edits']={}
+            self.undo_stack.append(saved)
             if len(self.undo_stack)>45:self.undo_stack.pop(0)
             self._sync_actions()
+
+    def cancel_mode(self):
+        if self.grading.picker:
+            self.grading.cancel()
+        elif self.manual_active:
+            self.start_manual()
+        else:
+            self.side_action('cancel')
+
+    def frames_menu(self):
+        if self.src_full is None or self.worker_busy:return
+        menu=tk.Menu(self.frame_menu,tearoff=False,bg=self.palette.bg,fg=self.palette.ink,
+                     activebackground=self.palette.blue,activeforeground=self.palette.bg)
+        menu.add_command(label='Добавить рамку по 4 углам',command=self.add_frame,
+                         state='disabled' if len(self._scan_frames())>=32 else 'normal')
+        menu.add_command(label='Удалить выбранную рамку',command=self.remove_frame,
+                         state='normal' if self._is_scan() else 'disabled')
+        menu.add_separator()
+        menu.add_command(label='История правок',command=self.show_history)
+        if hasattr(self,'frame_popup'):self.frame_popup.destroy()
+        self.frame_popup=menu
+        menu.tk_popup(self.frame_menu.winfo_rootx(),self.frame_menu.winfo_rooty()+self.frame_menu.winfo_height())
+
+    def finish_flag(self,key,var):
+        if self.src_full is None or self.worker_busy:return
+        state=self._snapshot()
+        state['edits'][key]=not var.get()
+        self._remember(snapshot=state)
+
+    def show_history(self,event=None):
+        if self.worker_busy or self.src_full is None or self.manual_active or self.side_editor:return
+        from edit_history import history_menu
+        history_menu(self,event)
+
+    def add_frame(self):
+        if self.worker_busy or self.src_full is None or len(self._scan_frames())>=32:return
+        self.manual_active=False
+        self.start_manual()
+        self.adding_frame=True
+        self.status_var.set('Новая рамка • отметь четыре угла по кругу. Esc отменяет добавление.')
+
+    def remove_frame(self):
+        if self.worker_busy or not self._is_scan():return
+        if not messagebox.askyesno('Удалить рамку',
+                f'Убрать фото №{self.candidate_index+1} и его правки из разметки? Исходный файл сохранится.',
+                parent=self.root):return
+        self.edit_frames(None)
+
+    def _layout_snapshot(self):
+        state=self._snapshot()
+        state['layout']=True
+        if self.folder.active:
+            r=self.folder
+            state['queue']=(r.scan.states.copy(),copy.deepcopy(r.views))
+        return state
+
+    def edit_frames(self, quad):
+        if self.side_editor:self.side_editor.leave()
+        self.manual_active=self.adding_frame=False
+        self.manual_points=[]
+        r=self.folder
+        if r.active:r.observe()
+        self._remember(snapshot=self._layout_snapshot())
+        frames=self._scan_frames()
+        active=self.candidate_index if frames else 0
+        if not frames:
+            frames=[QuadProposal(self.quad.copy(),3.,.85,'Фото на скане',self.curves)]
+        edits=[self.scan_edits.get(i,{}) for i in range(len(frames))]
+        edits[active]=self._edits()
+        turns=[self.result_turns.get(i if len(frames)>1 else -1,0) for i in range(len(frames))]
+        if quad is None:
+            for items in (frames,edits,turns):items.pop(active)
+            if r.active:
+                r.scan.states.pop(active)
+                r.views.pop(active)
+            active=min(active,len(frames)-1)
+        else:
+            active=len(frames)
+            frames.append(QuadProposal(quad.copy(),3.,.85,'Фото на скане'))
+            edits.append({})
+            turns.append(0)
+            if r.active:
+                r.scan.states.append('work')
+                r.views.append(['Вписать',[.5,.5]])
+        self.edge_cycles={}
+        self.border_candidates=frames if len(frames)>1 else []
+        self.candidate_index=active
+        self.scan_edits={i:values for i,values in enumerate(edits) if i!=active and values}
+        self.result_turns=dict(enumerate(turns)) if len(frames)>1 else {-1:turns[0]}
+        self.quad=frames[active].corners.copy()
+        self.curves=frames[active].curves
+        self.clone_anchor=None
+        self._apply_edits(edits[active])
+        self.zoom_var.set('Вписать')
+        self.zoom_center=[.5,.5]
+        if r.active:
+            # A layout edit changes numbering. Keep one reversible boundary
+            # between the old and new per-frame histories.
+            r.stacks={active:[self.undo_stack[-1]]}
+            r.redos={}
+            r.activate()
+        else:self._recompute_preview()
+        self.status_var.set(f'Фото {active+1} из {len(frames)}. Ctrl+Z вернёт прежнюю разметку.')
 
     def undo(self):
         if self.worker_busy:return
         if self.side_editor:
             self.side_editor.cancel()
             return
+        if self.manual_active:
+            self.start_manual()
+            return
         if not self.undo_stack:
-            self.status_var.set('История пуста.');return
+            self.status_var.set('История пуста.')
+            return
         self._restore_state()
 
-    def _restore_state(self):
+    def redo(self):
+        if self.worker_busy or self.side_editor or self.manual_active or not self.redo_stack:return
+        self._restore_state(redo=True)
+
+    def _restore_state(self,redo=False,render=True):
         if self.preview_job is not None:
             self.root.after_cancel(self.preview_job)
             self.preview_job=None
-        state=self.undo_stack.pop()
-        self._sync_actions()
-        self.edge_cycles=state['cycles']
-        self.scan_edits=state['scan_edits']
-        self.border_candidates=state['candidates']
-        self.candidate_index=state['index']
-        self.result_turns=state['turns']
+        source,target=(self.redo_stack,self.undo_stack) if redo else (self.undo_stack,self.redo_stack)
+        state=source.pop()
+        layout=state.get('layout',False)
+        target.append(self._layout_snapshot() if layout else self._snapshot())
+        if self.folder.active and self._is_scan() and not layout:
+            key=self.candidate_index
+            self.edge_cycles.pop(key,None)
+            if key in state['cycles']:self.edge_cycles[key]=state['cycles'][key]
+            self.result_turns[key]=state['turns'].get(key,0)
+        else:
+            self.edge_cycles=state['cycles']
+            self.scan_edits=state['scan_edits']
+            self.border_candidates=state['candidates']
+            self.candidate_index=state['index']
+            self.result_turns=state['turns']
         self.zoom_center=state['zoom_center']
         self.clone_anchor=state['clone_anchor']
         self.quad=np.asarray(state['quad'],np.float32)
@@ -527,8 +681,16 @@ class PhotoRectApp:
         if self.auto_mask_enabled and not self.approve_auto_var.get():
             self.show_mask_var.set(True)
             self.show_repair_var.set(False)
-        self._recompute_preview()
-        self.status_var.set('Последнее изменение отменено.')
+        if self.folder.active and layout:
+            r=self.folder
+            r.scan.states,r.views=state['queue']
+            r.stacks={r.frame:self.undo_stack}
+            r.redos={r.frame:self.redo_stack}
+            r.activate()
+        elif render:
+            self._recompute_preview()
+        self._sync_actions()
+        self.status_var.set('Изменение повторено.' if redo else 'Последнее изменение отменено.')
 
     def _reframe(self):
         # Use the original drag checkpoint even after several low-res previews.
@@ -582,6 +744,8 @@ class PhotoRectApp:
                 self._preview_limit=limit
                 studio_ui.refresh_looks(self)
             self.working_preview=adjust_photo(self.corrected_preview,*tone)
+            self.last_ratio=(self.ratio_var.get(),self.custom_w.get(),self.custom_h.get())
+            self.grading.draw()
             self._draw_both()
         except Exception as exc:
             self.status_var.set(f'Ошибка геометрии или пропорций: {exc}')
@@ -589,7 +753,12 @@ class PhotoRectApp:
 
     def _geometry_changed(self):
         if self.src_full is None:return
-        self._remember();self._reframe();self._recompute_preview()
+        saved=self._snapshot()
+        if hasattr(self,'last_ratio'):
+            saved['edits'].update(zip(('ratio','custom_w','custom_h'),self.last_ratio))
+        self._remember(snapshot=saved)
+        self._reframe()
+        self._recompute_preview()
         self.status_var.set('Геометрия изменена. Проверь положение ретуши.')
 
     def _set_color_mode(self,mode):
@@ -735,6 +904,7 @@ class PhotoRectApp:
 
     def auto_detect(self):
         if self.src_work is None or self.worker_busy:return
+        if self.folder.active:return self.folder.redetect()
         from scan_auto import initial_frames, initial_turns
         small=self.src_work
         shape=self.src_full.shape
@@ -883,6 +1053,8 @@ class PhotoRectApp:
         self._select_candidate((self.candidate_index+1)%len(self.border_candidates))
 
     def _select_candidate(self,index):
+        if self.folder.active and self._is_scan():
+            return self.folder.select(index)
         self._remember()
         if self._is_scan():
             self.border_candidates=self._scan_frames()
@@ -923,6 +1095,9 @@ class PhotoRectApp:
 
     def use_full_frame(self):
         if self.src_work is None or self.worker_busy:return
+        if self.folder.active and self._is_scan():
+            self.status_var.set('Для всего скана открой этот файл через «Открыть фото».')
+            return
         self._remember()
         h,w=self.src_work.shape[:2]
         if self._is_scan():
@@ -943,6 +1118,7 @@ class PhotoRectApp:
         if self.side_editor:self.side_editor.leave()
         if self.src_work is None:return
         if self.expanded:self.toggle_result()
+        self.adding_frame=False
         self.manual_active=not self.manual_active
         self.manual_points=[]
         self._draw_left()
@@ -1025,7 +1201,7 @@ class PhotoRectApp:
         if len(name)>38:name=name[:28]+'…'+name[-8:]
         self.file_var.set(f'{name}    ·    {w} × {h}    ·    {self.src_full.itemsize*8} бит')
         scan=self._is_scan()
-        if scan:
+        if scan and not self.folder.active:
             self.batch_button.configure(text=f'Экспорт всех с правками  ·  {len(self.border_candidates)}')
             if not self.batch_button.winfo_manager():
                 self.batch_button.pack(side='right',padx=12,before=self.file_label)
@@ -1154,6 +1330,9 @@ class PhotoRectApp:
             if len(self.manual_points)==4:
                 candidate=order_quad(np.asarray(self.manual_points,np.float32))
                 if is_valid_quad(candidate):
+                    if self.adding_frame:
+                        self.edit_frames(candidate)
+                        return
                     self._remember()
                     self.quad=candidate
                     self.curves=None
@@ -1326,16 +1505,19 @@ class PhotoRectApp:
         loaded=self.src_full is not None
         self.light_toggle.state(['!disabled' if loaded else 'disabled'])
         self.color_box.state(['!disabled' if loaded else 'disabled'])
-        state=(loaded,bool(self.undo_stack),bool(self.side_editor),self.manual_active,len(self.border_candidates)>1)
+        state=(loaded,bool(self.undo_stack),bool(self.redo_stack),bool(self.side_editor),self.manual_active,len(self.border_candidates)>1)
         if getattr(self,'_actions_state',None)==state:return
         self._actions_state=state
         self.manual_button.configure(text='Отменить разметку' if self.manual_active else '4 угла вручную',
                                      style='Panel.Solid.TButton' if self.manual_active else 'Quiet.TButton')
         for btn in (self.curve_check,*self.tool_buttons.values(),*self.photo_buttons):
             btn.state(['!disabled' if loaded else 'disabled'])
+        self.redo_button.state(['!disabled' if self.redo_stack and not self.side_editor else 'disabled'])
         self.undo_button.state(['!disabled' if self.undo_stack or self.side_editor else 'disabled'])
         self.expand_button.state(['!disabled' if loaded and not self.side_editor and not self.manual_active else 'disabled'])
         self.next_button.state(['!disabled' if len(self.border_candidates)>1 else 'disabled'])
+        if self.folder and self.folder.active and self.folder.scan.states:
+            self.folder.strip.protect_actions()
 
     def _sync_repair_ui(self):
         # Viewing the mask or the result must not implicitly approve a proposal.
@@ -1487,6 +1669,9 @@ class PhotoRectApp:
                     original=self.corrected_preview if self._compare_original() else self.working_preview
                     before=rotate_result(display_rgb(original),self.rotate_count)
                     arr[:,:cut]=before[:,:cut]
+                if self.grading.enabled() and self.grading.clip.get():
+                    from grading import clipping
+                    arr=clipping(arr)
                 self._fit_canvas(c,arr,'right')
             else:
                 # At 100%/200% paint and inspect pixels at actual export resolution.
@@ -1519,6 +1704,9 @@ class PhotoRectApp:
                     original=self.full_rect if self._compare_original() and self.full_rect is not None else base
                     before=display_rgb(rotate_result(original[y:y+rh,x:x+rw],self.rotate_count))
                     crop[:,:cut]=before[:,:cut]
+                if self.grading.enabled() and self.grading.clip.get():
+                    from grading import clipping
+                    crop=clipping(crop)
                 dw,dh=tw*zoom,th*zoom
                 out=ImageTk.PhotoImage(Image.fromarray(crop).resize((dw,dh),Image.Resampling.NEAREST),master=self.root)
                 c.create_image(x0,y0,anchor='nw',image=out)
@@ -1599,6 +1787,12 @@ class PhotoRectApp:
 
     def _paint_start(self,e):
         if self.worker_busy:return
+        if self.grading.enabled():
+            if self.grading.picker and self.right_mapping and self.corrected_preview is not None:
+                point=self._normalized(self.right_mapping,e.x,e.y)
+                if point is not None:self.grading.sample(point)
+                return
+            if not self.compare:return
         if self.compare and self.right_mapping:
             self.sliding=True
             self._slide(e)
@@ -1823,7 +2017,7 @@ class PhotoRectApp:
                                 'Сверь области бликов на 100%: автоматическая замена может ошибаться.')
         self._run('Второй кадр',work,finish)
 
-    def _project_data(self,project_path,encode=True):
+    def _project_data(self,project_path,encode=True,review=False):
         if self.source_path is None:raise ValueError('Нет открытого снимка.')
         src_path=Path(self.source_path)
         source=app_paths.project_reference(src_path,project_path)
@@ -1831,7 +2025,7 @@ class PhotoRectApp:
         q=self.quad.astype(np.float64);q[:,0]/=w;q[:,1]/=h
         # The selected print stays at the top level for existing v2 readers.
         def portable(edits):
-            return {k:v for k,v in edits.items() if k!='_glare'}
+            return {k:v for k,v in edits.items() if review or k!='_glare'}
         frames=[]
         for i,item in enumerate(self._scan_frames()):
             entry=dict(quad=(item.corners/[w,h]).tolist(),turns=self.result_turns.get(i,0),
@@ -1878,6 +2072,9 @@ class PhotoRectApp:
 
     def load_project_file(self,path):
         if self.worker_busy:return
+        self.folder.flush_then(lambda:self._open_project(path))
+
+    def _open_project(self,path):
         def read(data):
             original=app_paths.resolve_reference(path,data['source'])
             if not original.exists():
@@ -1889,27 +2086,43 @@ class PhotoRectApp:
             self._run('Открытие проекта',work,lambda result:install(data,original,result))
 
         def install(data,original,result):
-            src,small,(q,curves,frames,index)=result
-            self._install_source(original,src,small)
-            # v2 projects from earlier versions store frames relative to a
-            # previously rotated source. New rotations affect the result only.
-            self.legacy_rotation=int(data.get('rotate',0))%4
-            self.result_turns={i:int(frame.get('turns',0))%4 for i,frame in enumerate(data.get('scan_frames',[]))}
-            if not frames:self.result_turns[-1]=int(data.get('result_turns',0))%4
-            self.quad=q;self.curves=curves
-            self.border_candidates=frames;self.candidate_index=index
-            self.manual_active=False;self.manual_points=[]
-            self.scan_edits={i:f['edits'] for i,f in enumerate(data.get('scan_frames',[]))
-                             if i!=index and 'edits' in f}
-            self.project_path=str(path)
-            self._apply_edits(data)
+            self.folder.detach()
+            self._install_project(path,data,original,result)
             self._recompute_preview()
-            method=self.method_var.get()
-            if method=='Бигармоника' and not retouch.available():
-                self.status_var.set(retouch.INSTALL_NOTE)
-            else:
-                self.status_var.set('Проект открыт. При необходимости добавь второй кадр для бликов заново.')
+            self.recovery.reset()
         self._run('Чтение проекта',lambda report:load_project(path),read)
+
+    def restore_proposals(self,data):
+        from folder_review import unpack_candidates
+        proposals=unpack_candidates(data.get('review_candidates',[]))
+        if self._is_scan():
+            for item,old in zip(self.border_candidates,proposals):
+                item.original=old.original
+        elif proposals:
+            self.border_candidates=proposals
+            self.candidate_index=data['review_candidate']
+
+    def _install_project(self,path,data,original,result):
+        src,small,(q,curves,frames,index)=result
+        self._install_source(original,src,small)
+        # v2 projects from earlier versions store frames relative to a
+        # previously rotated source. New rotations affect the result only.
+        self.legacy_rotation=int(data.get('rotate',0))%4
+        self.result_turns={i:int(frame.get('turns',0))%4 for i,frame in enumerate(data.get('scan_frames',[]))}
+        if not frames:self.result_turns[-1]=int(data.get('result_turns',0))%4
+        self.quad=q;self.curves=curves
+        self.border_candidates=frames;self.candidate_index=index
+        self.manual_active=False;self.manual_points=[]
+        self.scan_edits={i:f['edits'] for i,f in enumerate(data.get('scan_frames',[]))
+                         if i!=index and 'edits' in f}
+        self.project_path=str(path)
+        self._apply_edits(data)
+
+        method=self.method_var.get()
+        if method=='Бигармоника' and not retouch.available():
+            self.status_var.set(retouch.INSTALL_NOTE)
+        else:
+            self.status_var.set('Проект открыт. При необходимости добавь второй кадр для бликов заново.')
 
     def _clear_size(self):
         if self._packed_export is not None:
@@ -2074,7 +2287,7 @@ class PhotoRectApp:
                 quality=self.quality_var.get()
                 name=Path(self.source_path).stem+'_AI'
                 dialog.destroy()
-                self._run('Подготовка ИИ-копии',lambda report:encode_image(image,mode,quality),
+                self._run('Подготовка ИИ-копии',lambda report:encode_image(image,mode,quality,source=self.source_path,turns=turns+self.legacy_rotation),
                           lambda packed:self._offer_export(name,mode,quality,packed,(h,w)))
             ttk.Button(footer,text='Закрыть',style='Quiet.TButton',command=dialog.destroy).pack(side='left')
             ttk.Button(footer,text='Сохранить копию',style='Flat.TButton',command=save).pack(side='right')
@@ -2116,7 +2329,7 @@ class PhotoRectApp:
             image=plan.geometry(report) if archive else (cached if cached is not None else plan.repaired(report))
             image=rotate_result(image,turns)
             report('Сжатие • '+studio_ui.format_title(mode,quality)+'…')
-            packed=encode_image(image,mode,quality)
+            packed=encode_image(image,mode,quality,source=self.source_path,turns=turns+self.legacy_rotation)
             report('Размер • '+studio_ui.size_text(len(packed)))
             return packed,image.shape[:2]
         def finish(result):
@@ -2179,7 +2392,7 @@ class PhotoRectApp:
                     while path.exists():
                         suffix+=1
                         path=Path(folder)/f'{name}_{suffix}{ext}'
-                    total+=export_image(path,image,mode,quality)
+                    total+=export_image(path,image,mode,quality,source=self.source_path,turns=turns.get(i,0)+self.legacy_rotation)
                     del image
                 except ai_pack.Cancelled:
                     raise

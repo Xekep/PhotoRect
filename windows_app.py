@@ -34,6 +34,18 @@ def check_bundle(check_ai=False):
                 assert decoded.shape == image.shape
                 if mode != 'jpeg':
                     assert np.array_equal(decoded, image), mode
+            # Verify the bundled LUT path and TIFF metadata writer too.
+            from PIL import Image
+            from photo_core import adjust_photo
+            source = base/'dpi.png'
+            Image.fromarray(image).save(source,dpi=(600,600))
+            toned = adjust_photo(image,light={'grade':{'ev':5}})
+            assert toned[80,80,0] > image[80,80,0]
+            target = base/'dpi.tif'
+            export_image(target,toned,'tiff',source=source)
+            with Image.open(target) as saved:
+                assert tuple(map(round,saved.info['dpi']))==(600,600)
+            assert np.array_equal(load_rgb(target),toned)
             img16 = rotate_result(image.astype(np.uint16)*257,-1)
             path = base/'16-bit.jpg'
             export_image(path, img16, 'lossless')

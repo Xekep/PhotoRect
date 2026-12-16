@@ -16,6 +16,8 @@ def validate(data):
     if not isinstance(data, dict) or any(not bounded(data.get(k, 0), -100 if k in
             ('shadows', 'highlights') else 0, 100) for k in CONTROLS):
         raise ValueError('Неверные параметры освещения.')
+    from grading import validate as validate_grade
+    validate_grade(data.get('grade',{}))
     strokes = data.get('brush', [])
     if not isinstance(strokes, list) or len(strokes) > 3000:
         raise ValueError('Неверное количество мазков света.')

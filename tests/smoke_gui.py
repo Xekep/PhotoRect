@@ -41,6 +41,8 @@ with tempfile.TemporaryDirectory() as tmp:
     path=Path(tmp)/'photo.png'
     photo_core.save_lossless(path,photo)
     studio_ui.PREFERENCE=Path(tmp)/'theme.txt'
+    import recovery
+    recovery.drafts=lambda:studio_ui.PREFERENCE.parent/'drafts'
     root=tk.Tk();app=PhotoRectApp(root)
     root.geometry('1000x690')
     root.update_idletasks();root.update()
@@ -635,4 +637,163 @@ with tempfile.TemporaryDirectory() as tmp:
     x,y,w,h=cv2.boundingRect(np.uint8(pixels[:,:,2].astype(int)-pixels[:,:,0]>65))
     print('export:',pixels.shape,'circle:',w,h)
     assert abs(w-h)<=1 and 299<=w<=303
+    # Review folders share the single-scan editor, but never its approval state.
+    import app_paths
+    import folder_review as review
+    queue_dir=Path(tmp)/'очередь'
+    queue_dir.mkdir()
+    for name in ('2.png','10.png'):
+        photo_core.save_lossless(queue_dir/name,sheet)
+    with patch.object(app_paths,'data_dir',return_value=Path(tmp)/'profile'):
+        r=app.folder
+        with patch.object(filedialog,'askdirectory',return_value=str(queue_dir)):
+            app.folder_button.invoke()
+            wait()
+        assert r.active and r.strip.base.winfo_ismapped() and not app.batch_button.winfo_ismapped()
+        assert r.scan.path.name=='2.png' and len(r.scan.states)==2
+        assert r.strip.done.winfo_width()>=r.strip.done.winfo_reqwidth()-1
+        app._remember()
+        app.brightness_var.set(13)
+        app._tone_changed()
+        r.copy_tone()
+        app.rotate(1)
+        app.zoom_var.set('100%')
+        app._draw_right()
+        wait()
+        r.enter(SimpleNamespace(widget=root))
+        wait()
+        assert r.frame==1 and r.scan.states[0]=='ready'
+        assert app.detect_button.instate(['disabled'])
+        r.paste_tone()
+        assert app.brightness_var.get()==13
+        app.undo()
+        wait()
+        assert app.brightness_var.get()==0 and r.frame==1
+        app.rotate(-1)
+        wait()
+        r.select(0)
+        wait()
+        assert app.zoom_var.get()=='100%' and app.rotate_count==1
+        app.undo()
+        wait()
+        r.select(1)
+        wait()
+        assert r.scan.states[0]=='work' and app.rotate_count==3
+        r.select(0)
+        wait()
+        app.zoom_var.set('Вписать')
+        r.mark('ready')
+        wait()
+        r.mark('skip')
+        wait()
+        assert r.index==1 and r.frame==0 and r.scans[0].states==['ready','skip']
+        r.mark('ready')
+        wait()
+        assert r.frame==1
+        app.brightness_var.set(7)
+        app._tone_changed()
+        wait()
+        deadline=time.monotonic()+10
+        while time.monotonic()<deadline:
+            root.update()
+            time.sleep(.025)
+            if not r.dirty and not r.pending and r.scan.states[1]=='work':
+                break
+        assert review.load_review(r.scan.path,r.stamp)[1]['brightness']==7
+        r.open(queue_dir)
+        wait()
+        assert r.index==1 and r.frame==1 and app.brightness_var.get()==7
+        assert r.scans[0].states==['ready','skip'] and r.scan.states==['ready','work']
+        ready=Path(tmp)/'approved'
+        ready.mkdir()
+        app.format_var.set(photo_core.FORMATS['png'][0])
+        with patch.object(filedialog,'askdirectory',return_value=str(ready)):
+            r.strip.export.invoke()
+            wait()
+        assert {p.name for p in ready.iterdir()}=={'2_01.png','10_01.png'}
+        assert photo_core.load_rgb(ready/'2_01.png').mean()>photo_core.load_rgb(ready/'10_01.png').mean()
+        app.load_photo(queue_dir/'2.png')
+        wait()
+        assert not r.active and not r.strip.base.winfo_ismapped()
+        assert app.batch_button.winfo_ismapped() and app.brightness_var.get()==0
+        assert app.full_frame_button.instate(['!disabled'])
+        print('Folder review, autosave, resume, approved export and single-scan return OK')
+    # Test manual frame management and the grading page on a second scan.
+    from tkinter import simpledialog
+    app.tabs['Свет'].invoke()
+    panel=app.grading
+    panel.selector.set('Кривая и цвет')
+    panel.switch()
+    wait()
+    assert panel.graph.winfo_ismapped()
+    panel.press(SimpleNamespace(x=120,y=50))
+    panel.release(None)
+    app._remember()
+    panel.sliders['ev'][0].set(5)
+    panel.slide('ev')
+    app._tone_changed()
+    wait()
+    with patch.object(simpledialog,'askstring',return_value='Архив'):
+        panel.store()
+    panel.slot('B')
+    panel.reset(False)
+    assert not app.grade
+    panel.slot('A')
+    assert app.grade['ev']==5 and len(app.grade['RGB'])==3
+    panel.reset(False)
+    panel.load()
+    assert app.grade['ev']==5
+    app.rotate(1)
+    app.undo()
+    app.redo()
+    assert app.rotate_count==1
+    app.add_frame()
+    x0,y0,scale,*_=app.left_mapping
+    for x,y in [(60,55),(325,55),(325,250),(60,250)]:
+        app._corner_start(SimpleNamespace(x=round(x0+x*scale),y=round(y0+y*scale)))
+    wait()
+    assert len(app._scan_frames())==3 and app.candidate_index==2
+    app.rotate(2)
+    app._select_candidate(1)
+    with patch.object(messagebox,'askyesno',return_value=True):
+        app.remove_frame()
+    wait()
+    assert len(app._scan_frames())==2 and app.rotate_count==2
+    app.undo()
+    assert len(app._scan_frames())==3
+    app.redo()
+    assert len(app._scan_frames())==2
+    app._select_candidate(0)
+    assert app.rotate_count==1 and app.grade['ev']==5
+    app.recovery.flush(lambda:None)
+    wait()
+    draft=next(p for p in recovery.list_drafts() if p[0]==queue_dir/'2.png')
+    app.load_photo(queue_dir/'2.png')
+    wait()
+    assert not app.grade
+    app.recovery.restore(*draft)
+    wait()
+    assert app.rotate_count==1 and app.grade['ev']==5
+    with patch.object(app_paths,'data_dir',return_value=Path(tmp)/'profile'):
+        r.open(queue_dir)
+        wait()
+        r.go(0,1)
+        wait()
+        app.edit_frames(np.float32([[55,42],[300,42],[300,200],[55,200]]))
+        assert len(r.scan.states)==3 and r.scan.states[0]=='ready'
+        r.select(1)
+        app.edit_frames(None)
+        wait()
+        app.undo()
+        assert len(r.scan.states)==3 and r.scan.states[0]=='ready'
+        app.redo()
+        assert len(r.scan.states)==2 and r.scan.states[0]=='ready'
+        app.edit_frames(None)
+        assert r.scan.states==['ready'] and not app._is_scan()
+        app.undo()
+        assert len(r.scan.states)==2 and r.scan.states[0]=='ready'
+        r.strip.leave()
+        wait()
+    app.recovery.shutdown()
+    print('Draft, undo/redo, manual frames, curves, variants and presets OK')
     root.destroy()

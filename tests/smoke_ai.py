@@ -23,6 +23,8 @@ def smoke():
     messagebox.showerror=lambda *a,**kw:errors.append(a)
     ui_temp=TemporaryDirectory()
     studio_ui.PREFERENCE=Path(ui_temp.name)/'theme.txt'
+    import recovery
+    recovery.drafts=lambda:studio_ui.PREFERENCE.parent/'drafts'
     root=tk.Tk()
     root.geometry('1000x690')
     app=PhotoRectApp(root)

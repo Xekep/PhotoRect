@@ -251,6 +251,8 @@ def refresh_theme(app):
         if app.root.tk.call('winfo','exists',popdown):
             app.root.tk.call(popdown,'configure','-background',p.bg,'-foreground',p.ink,
                              '-selectbackground',p.inverse,'-selectforeground',p.on_inverse)
+    if getattr(app,'folder',None):app.folder.refresh()
+    if hasattr(app,'grading'):app.grading.draw()
     draw_welcome(app)
 
 
@@ -415,7 +417,7 @@ def build(app,ratios):
                        highlightthickness=1,command=cmd)
         scale.pack(side='right',padx=(5,0),pady=5 if chip else 7)
         app.sliders.append(scale)
-        if cmd==app._tone_slider:
+        if cmd==app._tone_slider or var is app.face_strength:
             # Keep one undo step for a complete drag, including the original mask.
             saved=None
             def begin(event):
@@ -493,6 +495,12 @@ def build(app,ratios):
     app.theme_button=button(brand,'☾',lambda:toggle_theme(app),'Theme.Quiet','Сменить тему  ·  Ctrl+Shift+T')
     app.theme_button.pack(side='right',fill='y')
     root.bind('<Control-Shift-T>',lambda e:toggle_theme(app))
+    app.folder_button=button(brand,'Открыть папку',lambda:app.folder.choose(),'Small.Quiet',
+                             'Очередь с ручной проверкой и автосохранением  ·  Ctrl+Shift+O')
+    app.folder_button.pack(side='right',padx=12)
+    app.drafts_button=button(brand,'Черновики ▾',lambda:app.recovery.menu(),'Small.Quiet',
+                             'Восстановить автосохранение одиночного скана')
+    app.drafts_button.pack(side='right',padx=(5,0))
     app.file_var=tk.StringVar(value='Фотографии и сканы')
     app.file_label=ttk.Label(brand,textvariable=app.file_var,style='Mono.TLabel',width=1)
     app.file_label.pack(side='left',expand=True,fill='x')
@@ -506,8 +514,14 @@ def build(app,ratios):
     button(actions,'Открыть проект',app.open_project_dialog,tip='Загрузить рамки и правки из файла .photorect.json').pack(side='left',padx=(7,0))
     button(actions,'Сохранить проект',app.save_project_dialog,
            tip=f'Сохранить редактируемые настройки  ·  {mod}Shift+S',photo=True).pack(side='left',padx=(7,0))
-    app.undo_button=button(actions,'Отменить',app.undo,tip=f'Отменить последнюю правку  ·  {mod}Z')
-    app.undo_button.pack(side='left',padx=(8,0))
+    app.undo_button=button(actions,'↶',app.undo,'Small.Quiet',tip=f'Отменить последнюю правку  ·  {mod}Z')
+    app.undo_button.configure(width=3)
+    app.undo_button.pack(side='left',padx=(6,0),fill='y')
+    app.redo_button=button(actions,'↷',app.redo,'Small.Quiet',f'Повторить  ·  {mod}Y')
+    app.redo_button.configure(width=3)
+    app.redo_button.pack(side='left',padx=(2,0),fill='y')
+    for b in (app.undo_button,app.redo_button):
+        b.bind('<Button-3>',app.show_history)
     app.export_button=button(actions,'  Экспорт  ',app.save_image,'Solid',
                              f'Сохранить результат в выбранном формате  ·  {mod}S',photo=True)
     app.export_button.pack(side='right',fill='y',padx=(8,0))
@@ -546,7 +560,11 @@ def build(app,ratios):
             if page is selected:page.grid()
             else:page.grid_remove()
         if selected is bw:refresh_looks(app)
-        if app.compare:app.view_repair('compare')
+        if hasattr(app,'grading'):
+            app.grading.cancel()
+            if app.compare:app.view_repair('compare')
+            elif app.grading.clip.get():app._draw_right()
+            if selected is lighting:app.root.after_idle(app.grading.draw)
     for col,(title,page) in enumerate((('Обработка',edit),('Свет',lighting),('ЧБ',bw),('Ретушь',repair),('Очистка',clean),('Финиш',finish))):
         page.grid(row=0,column=0,sticky='nsew')
         tab=ttk.Radiobutton(tabs,text=title,variable=app.tool_page,value=title,
@@ -564,8 +582,9 @@ def build(app,ratios):
     app.next_button.grid(row=0,column=1,sticky='ew',padx=(3,0))
     app.manual_button=button(r,'4 угла вручную',app.start_manual,photo=True)
     app.manual_button.grid(row=1,column=0,sticky='ew',padx=(0,3),pady=(5,0))
-    button(r,'Весь кадр',app.use_full_frame,tip='Взять весь исходный снимок без обрезки',
-           photo=True).grid(row=1,column=1,sticky='ew',padx=(3,0),pady=(5,0))
+    app.full_frame_button=button(r,'Весь кадр',app.use_full_frame,
+                                 tip='Взять весь исходный снимок без обрезки',photo=True)
+    app.full_frame_button.grid(row=1,column=1,sticky='ew',padx=(3,0),pady=(5,0))
     r=row(geo,2)
     button(r,'↷ 90°',lambda:app.rotate(-1),'Turn.Quiet','Повернуть только результат вправо',photo=True).pack(side='right')
     button(r,'↶ 90°',lambda:app.rotate(1),'Turn.Quiet','Повернуть только результат влево',photo=True).pack(side='right',padx=5)
@@ -604,7 +623,9 @@ def build(app,ratios):
     button(export,'Архивный оригинал',lambda:app.save_image(archive=True),'Flat',
            'Сохранить выровненный снимок в исходном цвете без ретуши и коррекции света',photo=True).pack(fill='x',pady=2)
 
-    tone=group(lighting,'Свет и детали')
+    from grade_ui import GradePanel
+    app.grading=GradePanel(app,lighting,button,hint)
+    tone=group(app.grading.basic,'Свет и детали')
     for key,caption,low,description in [
         ('clahe','Местный контраст',0,'CLAHE усиливает детали на выцветших участках.'),
         ('retinex','Retinex',0,'Выравнивает освещение на разных масштабах.'),
@@ -620,7 +641,7 @@ def build(app,ratios):
     app.light_preset.pack(side='left',fill='x',expand=True)
     app.light_reset=button(r,'Сброс',app.reset_light,'Reset.Quiet','Обнулить пять ползунков. Мазки сохранятся.')
     app.light_reset.pack(side='right',fill='y',padx=(6,0))
-    local=group(lighting,'Местная коррекция')
+    local=group(app.grading.basic,'Местная коррекция')
     app.light_toggle=ttk.Checkbutton(local,text='Кисть света',variable=app.light_brush,
                                      command=app.toggle_light_brush)
     app.light_toggle.pack(anchor='w')
@@ -749,8 +770,8 @@ def build(app,ratios):
     app.face_scale=slider(final,'Все лица, %',app.face_strength,0,100)
     app.face_button=button(final,'Выбрать лица',app.choose_faces,photo=True)
     app.face_button.pack(fill='x',pady=2)
-    check(final,'Раскрасить • DDColor',app.colorize_var)
-    check(final,'Увеличить ×2 • Real-ESRGAN',app.upscale_var)
+    check(final,'Раскрасить • DDColor',app.colorize_var,lambda:app.finish_flag('colorize',app.colorize_var))
+    check(final,'Увеличить ×2 • Real-ESRGAN',app.upscale_var,lambda:app.finish_flag('upscale',app.upscale_var))
     label(final,'GFPGAN может изменить черты лица.\nНоль отключает восстановление.','Muted.').pack(anchor='w',pady=5)
     app.finish_button=button(final,'Просмотр и сохранение',app.finish_copy,'Panel.Solid',
                              'Выбери восстановление лиц, раскраску или увеличение, чтобы подготовить копию.')
@@ -761,7 +782,7 @@ def build(app,ratios):
     app.glare_check=check(glare,'Применять второй кадр',app.glare_var,app._toggle_glare)
 
 
-    area=ttk.Frame(work)
+    area=app.view_area=ttk.Frame(work)
     area.pack(fill='both',expand=True)
     area.columnconfigure((0,1),weight=1,uniform='views')
     area.rowconfigure(0,weight=1)
@@ -782,6 +803,8 @@ def build(app,ratios):
             app.expand_button.pack(side='right',padx=2)
         else:
             app.original_pane=pane
+            app.frame_menu=button(head,'Рамки ▾',app.frames_menu,'Small.Quiet','Добавить или удалить фото на скане',photo=True)
+            app.frame_menu.pack(side='right',padx=3)
             app.count_var=tk.StringVar()
             ttk.Label(head,textvariable=app.count_var,style='Blue.TLabel').pack(side='right',padx=12)
         rule(pane)
