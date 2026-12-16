@@ -204,7 +204,10 @@ class SideEditor:
         app.quad = rect/self.factor
         if app._is_scan():
             app.border_candidates = app._scan_frames()
-        app._invalidate_geometry()
+        if self.drag is None:
+            app._reframe()
+        else:
+            app._invalidate_geometry()
 
     def press(self,e):
         app = self.app
@@ -293,6 +296,7 @@ class SideEditor:
             return
         if self.drag is None:return
         self.drag = None
+        self.app._reframe()
         if self.app.preview_job is not None:
             self.app.root.after_cancel(self.app.preview_job)
         self.preview()

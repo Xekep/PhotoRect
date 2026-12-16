@@ -690,6 +690,21 @@ def load_project(path: str | Path) -> dict[str,Any]:
     obj = json.loads(path.read_text(encoding='utf-8'))
     if not isinstance(obj,dict) or obj.get('version') != 2:
         raise ValueError('Неизвестный формат проекта.')
+    frames=obj.get('scan_frames',[])
+    if not isinstance(frames,list) or len(frames)>32:
+        raise ValueError('Неверное количество рамок.')
+    _validate_edits(obj)
+    for frame in frames:
+        if not isinstance(frame,dict):
+            raise ValueError('Неверная рамка.')
+        if 'edits' in frame:
+            _validate_edits(frame['edits'])
+    return obj
+
+
+def _validate_edits(obj):
+    if not isinstance(obj,dict) or '_glare' in obj or '_mask' in obj:
+        raise ValueError('Некорректные правки фотографии.')
     MonoSettings.from_project(obj)
     light_tools.validate(obj.get('light',{}))
     faces=obj.get('face_levels',[])
@@ -703,4 +718,3 @@ def load_project(path: str | Path) -> dict[str,Any]:
     for stroke in obj.get('strokes',[]):
         if stroke.get('kind') not in ('paint','erase','clone','heal','lasso') or len(stroke.get('points',[]))>50000:
             raise ValueError('Некорректные данные кисти.')
-    return obj

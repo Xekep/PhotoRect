@@ -18,6 +18,7 @@ class QuadProposal:
     evidence: float
     origin: str
     curves: np.ndarray | None = None
+    original: np.ndarray | None = None  # outline before automatic scan deskew
 
 
 def _order(points):

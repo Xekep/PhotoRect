@@ -424,14 +424,15 @@ with tempfile.TemporaryDirectory() as tmp:
     photo_core.save_project(bw_project,app._project_data(bw_project))
     app.load_project_file(str(bw_project))
     wait()
-    assert app._mono_settings()==settings and 'ЧБ' in app.batch_button['text']
+    assert app._mono_settings()==settings and app.batch_button.winfo_ismapped()
     bw_folder=Path(tmp)/'bw'
     bw_folder.mkdir()
     with patch.object(filedialog,'askdirectory',return_value=str(bw_folder)):
         app.save_scan()
         wait()
-    for path in saved:
-        expected=photo_core.convert_color(photo_core.load_rgb(path),settings)
+    for i,path in enumerate(saved):
+        expected=photo_core.load_rgb(path)
+        if i==1:expected=photo_core.convert_color(expected,settings)
         np.testing.assert_array_equal(photo_core.load_rgb(bw_folder/path.name),expected)
     app.load_project_file(str(project_path))
     wait()
@@ -473,6 +474,66 @@ with tempfile.TemporaryDirectory() as tmp:
     assert app._plan(export=True).mask is app.auto_mask_full and app.auto_mask_full is not None
     app.brightness_var.set(0)
     app._tone_changed()
+    wait()
+    # Leave an approved cleanup on photo 2 and independent edits on photo 1.
+    app.next_candidate()
+    wait()
+    assert app.candidate_index==0 and app.auto_mask_full is None
+    app.tabs['ЧБ'].invoke()
+    app.look_buttons['portrait'].invoke()
+    app.brightness_var.set(6)
+    app.light_vars['shadows'].set(14)
+    app.strokes=[dict(kind='paint',points=[[.22,.34]],radius=.025)]
+    app.ratio_var.set('1:1')
+    app._geometry_changed()
+    wait()
+    first=np.rot90(app._plan(True).repaired(lambda _:None),app.rotate_count)
+    both=Path(tmp)/'both.photorect.json'
+    with patch.object(filedialog,'asksaveasfilename',return_value=str(both)):
+        app.save_project_dialog()
+        wait()
+    app.load_project_file(str(both))
+    wait()
+    assert app.candidate_index==0 and app._mono_settings().mode=='portrait'
+    assert app.light_vars['shadows'].get()==14 and app.strokes and app.ratio_var.get()=='1:1'
+    app.next_candidate()
+    wait()
+    assert app.color_mode=='color' and app.brightness_var.get()==0
+    assert not app.strokes and app.ratio_var.get()=='По контуру' and not app._light_data()
+    assert app.approve_auto_var.get() and app.auto_mask_full.any()
+    mask_before=app.auto_mask_full.copy()
+    # Move the left edge after approving the mask. Check registration and undo.
+    app._remember()
+    app.quad[[0,3],0]+=24
+    app._reframe()
+    app._recompute_preview()
+    wait()
+    assert app.approve_auto_var.get() and app.auto_mask_full.any()
+    assert abs(np.nonzero(mask_before)[1].mean()-np.nonzero(app.auto_mask_full)[1].mean()-24)<1
+    app.undo()
+    wait()
+    np.testing.assert_array_equal(app.auto_mask_full,mask_before)
+    app.next_candidate()
+    wait()
+    assert app.batch_button.winfo_ismapped()
+    mixed=Path(tmp)/'mixed'
+    mixed.mkdir()
+    app.format_var.set(photo_core.FORMATS['png'][0])
+    with patch.object(filedialog,'askdirectory',return_value=str(mixed)):
+        app.batch_button.invoke()
+        wait()
+    results=sorted(mixed.glob('*.png'))
+    assert len(results)==2
+    np.testing.assert_array_equal(photo_core.load_rgb(results[0]),first)
+    np.testing.assert_array_equal(photo_core.load_rgb(results[1]),applied)
+    app.auto_detect()
+    wait()
+    assert app.color_mode=='portrait' and app.rotate_count==3
+    app.next_candidate()
+    wait()
+    assert app.approve_auto_var.get()
+    np.testing.assert_array_equal(app.auto_mask_full,mask_before)
+    app.load_project_file(str(project_path))
     wait()
     original_mask=app.auto_mask_full
     original_frames=[f.corners.copy() for f in app._scan_frames()]

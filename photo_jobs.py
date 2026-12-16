@@ -12,6 +12,76 @@ from photo_core import (adjust_photo, apply_repairs, composite_glare, fit_image,
 from border_detector import QuadProposal
 
 
+RATIOS = {
+    'По контуру': None, '10×15 вертикально': 2/3, '10×15 горизонтально': 3/2,
+    '3:4': 3/4, '4:3': 4/3, '1:1': 1, 'Свои пропорции': 'custom'
+}
+
+
+def aspect_ratio(label, width, height):
+    ratio = RATIOS[label]
+    if ratio != 'custom':
+        return ratio
+    a, b = float(width), float(height)
+    if a <= 0 or b <= 0 or not .08 < a/b < 12.5:
+        raise ValueError('Недопустимые пропорции фотографии.')
+    return a/b
+
+
+def encode_masks(data, report):
+    for entry in [data]+[f['edits'] for f in data.get('scan_frames', []) if 'edits' in f]:
+        mask = entry.pop('_mask', None)
+        if mask is not None:
+            report('Сжатие маски…')
+            entry['auto_mask_png'] = base64.b64encode(cv2.imencode('.png', mask)[1]).decode('ascii')
+
+
+def decode_mask(data):
+    encoded = data.pop('auto_mask_png', None)
+    if not encoded:
+        return
+    raw = np.frombuffer(base64.b64decode(encoded, validate=True), dtype=np.uint8)
+    mask = cv2.imdecode(raw, cv2.IMREAD_GRAYSCALE)
+    if mask is None:
+        raise ValueError('Ошибка чтения маски.')
+    data['_mask'] = mask
+
+
+def tone_settings(data):
+    from monochrome import MonoSettings
+    mono = MonoSettings.from_project(data) if data else MonoSettings('color')
+    tone = (mono if mono.mode != 'color' else False, data.get('contrast',100)/100,
+            data.get('brightness',0), data.get('illumination',0)/100, data.get('fade',0)/100)
+    return (*tone, data['light']) if data.get('light') else tone
+
+
+def finish_options(data):
+    faces = data.get('face_levels') or data.get('face_strength', 0)
+    if isinstance(faces, list) and not any(row[2] for row in faces):
+        faces = 0
+    return faces, data.get('colorize', False), data.get('upscale', False)
+
+
+def render_frame(src, frame, factor, turns, edits, report):
+    """Build and release the native-resolution buffers one print at a time."""
+    import retouch
+    from photo_core import rotate_result
+    ratio = aspect_ratio(edits.get('ratio','По контуру'), edits.get('custom_w','10'), edits.get('custom_h','15'))
+    curves = frame.curves*factor if frame.curves is not None else None
+    plan = RenderPlan(src, frame.corners*factor, curves, ratio, tone_settings(edits),
+                      edits.get('_glare') if edits.get('glare_enabled') else None,
+                      edits.get('strokes', []), edits.get('_mask') if edits.get('auto_approved') else None,
+                      retouch.METHODS[edits.get('method','Telea')], edits.get('inpaint_radius',2.2),
+                      noise=edits.get('noise',0))
+    image = rotate_result(plan.repaired(report), turns)
+    del plan
+    options = finish_options(edits)
+    if any(options):
+        import restoration
+        image = restoration.finish_image(image, *options, report)
+    return image
+
+
 def read_source(path, report, project=None):
     report('Загрузка изображения…')
     source=load_rgb(path)
@@ -23,7 +93,9 @@ def read_source(path, report, project=None):
     small,_=fit_image(source,1900)
     if not project:
         report('Поиск границ фотографий…')
-        return source,small,photo_quad_candidates(small,maximum=32)
+        from scan_auto import initial_frames, initial_turns
+        frames=initial_frames(small,photo_quad_candidates(small,maximum=32),source.shape)
+        return source,small,(frames,initial_turns(small,frames,report))
     h,w=small.shape[:2]
     q=(np.asarray(project['quad_normalized'],np.float64).reshape(4,2)*[w,h]).astype(np.float32)
     if not is_valid_quad(q):
@@ -32,14 +104,7 @@ def read_source(path, report, project=None):
     curves=None if saved is None else (np.asarray(saved,np.float64)*[w,h]).astype(np.float32)
     if curves is not None and not is_valid_curves(q,curves):
         raise ValueError('Недопустимые кривые края в проекте.')
-    encoded=project.get('auto_mask_png')
-    mask=None
-    if encoded:
-        report('Чтение маски…')
-        raw=np.frombuffer(base64.b64decode(encoded),dtype=np.uint8)
-        mask=cv2.imdecode(raw,cv2.IMREAD_GRAYSCALE)
-        if mask is None:
-            raise ValueError('Не удалось прочитать автомаску проекта.')
+    decode_mask(project)
     frames=[]
     index=int(project.get('scan_index',0))
     saved_frames=project.get('scan_frames',[])
@@ -51,8 +116,10 @@ def read_source(path, report, project=None):
         if edges is not None:edges=(np.asarray(edges)*[w,h]).astype(np.float32)
         if not is_valid_quad(corners) or (edges is not None and not is_valid_curves(corners,edges)):
             raise ValueError('Недопустимые координаты на скане.')
+        if 'edits' in frame:
+            decode_mask(frame['edits'])
         frames.append(QuadProposal(corners,3.,.85,'Фото на скане',edges))
-    return source,small,(q,curves,mask,frames,index)
+    return source,small,(q,curves,frames,index)
 
 
 @dataclass
@@ -98,6 +165,8 @@ class RenderPlan:
                 from restoration import denoise
                 self.filtered=denoise(image,self.noise,report)
             image=self.filtered
+        if self.mask is not None and self.mask.shape!=image.shape[:2]:
+            raise ValueError('Размер маски не совпадает с рамкой. Проверь границы и очистку.')
         if not self.strokes and self.mask is None:
             return image
         report('Ретушь в полном разрешении…')

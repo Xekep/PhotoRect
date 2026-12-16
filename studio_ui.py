@@ -425,7 +425,10 @@ def build(app,ratios):
     app.theme_button.pack(side='right',fill='y')
     root.bind('<Control-Shift-T>',lambda e:toggle_theme(app))
     app.file_var=tk.StringVar(value='Фотографии и сканы')
-    ttk.Label(brand,textvariable=app.file_var,style='Mono.TLabel',width=1).pack(side='left',expand=True,fill='x')
+    app.file_label=ttk.Label(brand,textvariable=app.file_var,style='Mono.TLabel',width=1)
+    app.file_label.pack(side='left',expand=True,fill='x')
+    app.batch_button=button(brand,'Экспорт всех с правками',app.save_scan,'Small.Solid',
+                            'Сохранить все рамки в папку. Для каждого фото применяются его правки, очистка и выбранные ИИ-эффекты.')
     rule(content)
     actions=ttk.Frame(content,padding=(18,13))
     actions.pack(fill='x')
@@ -522,14 +525,10 @@ def build(app,ratios):
     app.color_box=combo(r,app.color_label,list(COLOR_MODES.values()),app.change_color,17)
     app.color_box.pack(fill='x',expand=True)
     hint(app.color_box,'На вкладке «ЧБ» есть миниатюры и микшер цветов. '
-                       'Фильтр действует и при экспорте всех фото со скана.')
+                       'Фильтр действует только на выбранное фото.')
     export=group(edit,'Экспорт без ретуши')
     button(export,'Архивный оригинал',lambda:app.save_image(archive=True),'Flat',
            'Сохранить выровненный снимок в исходном цвете без ретуши и коррекции света',photo=True).pack(fill='x',pady=2)
-    app.batch_button=button(export,'Все фото со скана',app.save_scan,'Flat',
-                            'Применить выбранный режим цвета ко всем кадрам без ретуши и правок света')
-    app.batch_button.pack(fill='x',pady=2)
-    app.batch_button.state(['disabled'])
 
     tone=group(lighting,'Свет и детали')
     for key,caption,low,description in [
@@ -669,7 +668,7 @@ def build(app,ratios):
     slider(fade,'Восстановить',app.fade_var,0,100,app._tone_slider)
     button(fade,'Автоуровни',app.recover_faded,'Flat',photo=True).pack(fill='x',pady=3)
     label(fade,'Свет и контраст. Действует и при\nобычном экспорте.','Muted.').pack(anchor='w',pady=2)
-    final=group(finish,'Отдельная ИИ-копия')
+    final=group(finish,'ИИ-копия и экспорт всех')
     app.face_scale=slider(final,'Все лица, %',app.face_strength,0,100)
     app.face_button=button(final,'Выбрать лица',app.choose_faces,photo=True)
     app.face_button.pack(fill='x',pady=2)
