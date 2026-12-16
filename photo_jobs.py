@@ -62,7 +62,7 @@ def finish_options(data):
     return faces, data.get('colorize', False), data.get('upscale', False)
 
 
-def render_frame(src, frame, factor, turns, edits, report):
+def render_frame(src, frame, factor, turns, edits, report, *, active_plan=None):
     """Build and release the native-resolution buffers one print at a time."""
     import retouch
     from photo_core import rotate_result
@@ -73,6 +73,8 @@ def render_frame(src, frame, factor, turns, edits, report):
                       edits.get('strokes', []), edits.get('_mask') if edits.get('auto_approved') else None,
                       retouch.METHODS[edits.get('method','Telea')], edits.get('inpaint_radius',2.2),
                       noise=edits.get('noise',0))
+    if active_plan is not None:
+        plan.reuse(active_plan)
     image = rotate_result(plan.repaired(report), turns)
     del plan
     options = finish_options(edits)
@@ -82,9 +84,10 @@ def render_frame(src, frame, factor, turns, edits, report):
     return image
 
 
-def read_source(path, report, project=None):
-    report('Загрузка изображения…')
-    source=load_rgb(path)
+def read_source(path, report, project=None, *, source=None):
+    if source is None:
+        report('Загрузка изображения…')
+        source=load_rgb(path)
     if min(source.shape[:2])<50:
         raise ValueError('Изображение слишком маленькое.')
     report('Подготовка предпросмотра…')
@@ -122,6 +125,11 @@ def read_source(path, report, project=None):
     return source,small,(q,curves,frames,index)
 
 
+def _same_pixels(a, b):
+    # Folder reviews decode arrays from disk. Interactive edits normally share them.
+    return a is b or (a is not None and b is not None and a.dtype == b.dtype and np.array_equal(a,b))
+
+
 @dataclass
 class RenderPlan:
     source: np.ndarray
@@ -138,7 +146,26 @@ class RenderPlan:
     base: np.ndarray | None = None
 
     noise: int = 0
-    filtered: np.ndarray | None = None
+    filtered: np.ndarray | None = None  # SCUNet prediction at 100%, before blending
+    restored: np.ndarray | None = None  # after repairs, before any colour correction
+
+    def reuse(self, previous):
+        # Plans hold detached strokes and immutable source, glare and mask arrays.
+        # Only upstream dependencies decide whether a costly stage can be shared.
+        if (previous is None or previous.source is not self.source or
+                self.ratio != previous.ratio or not np.array_equal(self.quad, previous.quad)
+                or not np.array_equal(self.curves, previous.curves)):
+            return
+        if previous.rect is not None:
+            self.rect = previous.rect
+        if (self.glare is None) != (previous.glare is None) or (
+                self.glare is not None and any(not _same_pixels(x,y) for x,y in zip(self.glare,previous.glare))):
+            return
+        self.filtered = previous.filtered
+        if (self.noise == previous.noise and _same_pixels(self.mask,previous.mask) and
+                self.method == previous.method and self.radius == previous.radius and
+                self.strokes == previous.strokes):
+            self.restored = previous.restored
 
     def geometry(self, report):
         if self.rect is None:
@@ -146,28 +173,42 @@ class RenderPlan:
             self.rect=rectify(self.source,self.quad,self.ratio,curves=self.curves)
         return self.rect
 
+    def original(self, report):
+        image=self.geometry(report)
+        if self.glare is None:return image
+        report('Обработка бликов…')
+        return composite_glare(image,*self.glare)
+
+    def grade(self, image, report):
+        if self.tone in ((False,1.,0,0.),(False,1.,0,0.,0.)):
+            return image
+        report('Коррекция света и цвета…')
+        return adjust_photo(image,*self.tone)
+
     def adjusted(self, report):
+        # The Before/Mask view never requires neural inference.
         if self.base is None:
-            image=self.geometry(report)
-            if self.glare is not None:
-                report('Обработка бликов…')
-                image=composite_glare(image,*self.glare)
-            if self.tone not in ((False,1.,0,0.),(False,1.,0,0.,0.)):
-                report('Коррекция света и цвета…')
-                image=adjust_photo(image,*self.tone)
-            self.base=image
+            self.base=self.grade(self.original(report),report)
         return self.base
 
-    def repaired(self,report):
-        image=self.adjusted(report)
-        if self.noise:
-            if self.filtered is None:
-                from restoration import denoise
-                self.filtered=denoise(image,self.noise,report)
-            image=self.filtered
+    def restore(self, report):
+        if self.restored is not None:
+            return self.restored
+        image=self.original(report)
         if self.mask is not None and self.mask.shape!=image.shape[:2]:
             raise ValueError('Размер маски не совпадает с рамкой. Проверь границы и очистку.')
-        if not self.strokes and self.mask is None:
-            return image
-        report('Ретушь в полном разрешении…')
-        return apply_repairs(image,self.strokes,self.mask,self.method,self.radius,report)[0]
+        if self.noise:
+            from restoration import denoise, mix_noise
+            if self.filtered is None:
+                self.filtered=denoise(image,100,report)
+            image=mix_noise(image,self.filtered,self.noise)
+        if self.strokes or self.mask is not None:
+            report('Ретушь в полном разрешении…')
+            image=apply_repairs(image,self.strokes,self.mask,self.method,self.radius,report)[0]
+        self.restored=image
+        return image
+
+    def repaired(self,report):
+        if not self.noise and not self.strokes and self.mask is None and self.glare is None:
+            return self.adjusted(report)
+        return self.grade(self.restore(report),report)

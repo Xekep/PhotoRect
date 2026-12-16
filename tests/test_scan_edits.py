@@ -98,6 +98,7 @@ def test_frame_export_uses_only_its_own_applied_settings(monkeypatch):
     mask[70:90,50:65]=255
     log=[]
     def denoise(im,amount,report):
+        np.testing.assert_array_equal(im,src)
         log.append(amount)
         return im
     def finish(im,faces,color,upscale,report):
@@ -108,7 +109,7 @@ def test_frame_export_uses_only_its_own_applied_settings(monkeypatch):
     edits=dict(color_mode='film',brightness=5,_mask=mask,auto_approved=False,noise=20,
                face_strength=22,colorize=False,upscale=True)
     result=render_frame(src,frame,1,1,edits,lambda _:None)
-    assert log==[20,(22,False,True)]
+    assert log==[100,(22,False,True)]
     np.testing.assert_array_equal(result,np.rot90(pc.adjust_photo(src,'film',brightness=5)))
     edits['auto_approved']=True
     applied=render_frame(src,frame,1,1,edits,lambda _:None)

@@ -80,6 +80,7 @@ class SideEditor:
     def accept(self):
         if self.mode=='adjust':
             self.leave()
+            self.app._draw_right()
             self.app.status_var.set('Рамка сохранена. Ctrl+Z вернёт прежние границы.')
         elif self.mode=='pick' and len(self.selected)==2:
             self.lock()

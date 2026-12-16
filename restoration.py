@@ -51,10 +51,16 @@ def remove(image,mask,report):
     return result
 
 
+def mix_noise(image, clean, strength):
+    # Never blend into the prediction. The next strength uses the same endpoints.
+    if strength >= 100:return clean
+    if strength <= 0:return image
+    amount = strength/100
+    return cv2.addWeighted(image,1-amount,clean,amount,0)
+
+
 def denoise(image,strength,report):
-    clean = ai_pack.infer('noise',image,report)
-    amount = float(np.clip(strength/100,0,1))
-    return cv2.addWeighted(image,1-amount,clean,amount,0,dst=clean)
+    return mix_noise(image,ai_pack.infer('noise',image,report),strength)
 
 
 def dust_mask(gray,sensitivity,report):

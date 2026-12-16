@@ -425,17 +425,28 @@ def adjust_photo(image: np.ndarray, grayscale: bool | str | MonoSettings = False
                  brightness: float = 0., illumination: float = 0., fade: float = 0.,
                  light: dict | None = None) -> np.ndarray:
     original=image
-    if light and light.get('grade'):
+    options=light or {}
+    grade=options.get('grade',{})
+    if grade:
         from grading import apply
-        image = apply(image,light['grade'])
-    if grayscale:
-        image = convert_color(image, 'neutral' if grayscale is True else grayscale)
+        # Keep the original high precision single LUT when there is no
+        # spatial correction between exposure and the output curves.
+        split=illumination or fade or any(options.get(k) for k in (*light_tools.CONTROLS,'brush'))
+        early={k:v for k,v in grade.items() if k in ('ev','warmth','tint')} if split else grade
+        image=apply(image,early)
+        grade={k:v for k,v in grade.items() if k not in early}
     if illumination:
         image = correct_illumination(image, illumination)
     if fade:
         image = recover_faded(image,fade)
     if light:
-        image = light_tools.enhance(image, light)
+        if grayscale and light.get('spots'):
+            options=dict(light,spots=0)
+        image = light_tools.enhance(image, options)
+    if grade:
+        image=apply(image,grade)
+    if grayscale:
+        image = convert_color(image, 'neutral' if grayscale is True else grayscale)
     if contrast == 1. and brightness == 0:
         return image.copy() if image is original else image
     maxval = 65535. if image.dtype == np.uint16 else 255.

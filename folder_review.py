@@ -13,7 +13,7 @@ import numpy as np
 import app_paths
 from border_detector import QuadProposal
 from photo_core import FORMATS, export_image, validate_project
-from photo_jobs import finish_options, read_source, render_frame
+from photo_jobs import RenderPlan, finish_options, read_source, render_frame
 
 EXTENSIONS = {'.png', '.jpg', '.jpeg', '.tif', '.tiff', '.bmp', '.webp'}
 STATES = {'new': 'Не проверено', 'check': 'Проверить', 'work': 'В работе',
@@ -208,7 +208,15 @@ def check_export(selected, mode):
     return extras
 
 
-def export_ready(selected, folder, mode, quality, report):
+@dataclass(frozen=True)
+class ActiveFrame:
+    path: Path
+    stamp: list
+    index: int
+    plan: RenderPlan
+
+
+def export_ready(selected, folder, mode, quality, report, *, cached: ActiveFrame | None = None):
     """Reopen only approved scans. Abort if their files or approvals have changed."""
     total = sum(s.count('ready') for _, s in selected)
     count = 0
@@ -220,7 +228,11 @@ def export_ready(selected, folder, mode, quality, report):
             if not saved or saved[0]['states'] != states:
                 raise ValueError('Скан или разметка изменились. Проверь фото заново.')
             data = saved[1]
-            src, small, (q, curves, frames, active) = read_source(path, report, data)
+            plan = None
+            if cached and cached.path == path and cached.stamp == stamp and not data.get('rotate'):
+                plan = cached.plan
+            src, small, (q, curves, frames, active) = read_source(
+                path, report, data, source=plan.source if plan else None)
             if signature(path) != stamp:
                 raise ValueError('Скан изменился при чтении.')
             if mode in ('jpeg', 'webp') and src.dtype == np.uint16:
@@ -237,7 +249,8 @@ def export_ready(selected, folder, mode, quality, report):
                     report(f'{count+1} из {total} • {path.name} №{j+1} • {note}')
                 stage('Обработка…')
                 turns = data['scan_frames'][j]['turns'] if data['scan_frames'] else data['result_turns']
-                image = render_frame(src, frame, factor, turns, edits, stage)
+                image = render_frame(src, frame, factor, turns, edits, stage,
+                                     active_plan=plan if plan and cached.index == j else None)
                 stage('Сохранение…')
                 base = f'{path.stem}_{j+1:02d}'
                 ext = FORMATS[mode][1]

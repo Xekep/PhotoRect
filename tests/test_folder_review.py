@@ -95,6 +95,28 @@ def test_preserve_last_good_file_on_error(scan,monkeypatch):
     assert len(list(review.cache_file(scan).parent.iterdir()))==1
 
 
+def test_ready_export_reuses_current_image_only_while_stamp_matches(scan,tmp_path,monkeypatch):
+    import ai_pack
+    import photo_jobs
+    from unittest.mock import Mock
+    project=dict(single(),noise=35)
+    save(scan,project)
+    src,_,(q,_,_,_)=photo_jobs.read_source(scan,lambda _:None,project)
+    current=photo_jobs.RenderPlan(src,q,None,None,(False,1,0,0,0),None,[],None,'telea',2.2,noise=35)
+    infer=Mock(side_effect=lambda key,image,report:image+20)
+    monkeypatch.setattr(ai_pack,'infer',infer)
+    current.repaired(lambda _:None)
+    cache=review.ActiveFrame(scan,review.signature(scan),0,current)
+    review.export_ready([(scan,['ready'])],tmp_path,'png',95,lambda _:None,cached=cache)
+    infer.assert_called_once()
+    assert pc.load_rgb(tmp_path/'фото 2_01.png').mean()==97
+    pc.save_lossless(scan,np.full((100,150,3),110,np.uint8))
+    save(scan,project)
+    review.export_ready([(scan,['ready'])],tmp_path,'png',95,lambda _:None,cached=cache)
+    assert infer.call_count==2
+    assert pc.load_rgb(tmp_path/'фото 2_01_2.png').mean()==127
+
+
 def test_export_ready_only_and_keep_existing_files(scan,tmp_path):
     save(scan,single())
     out=tmp_path/'done'

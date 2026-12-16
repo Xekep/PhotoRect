@@ -395,9 +395,7 @@ class FolderController:
         data.update(self.clipboard)
         if a.light_strokes:
             data['light'] = dict(data['light'], brush=a.light_strokes)
-        a._apply_edits(data)
-        a._invalidate_tone()
-        a._recompute_preview()
+        a.apply_look(data)
         self.observe()
         a.status_var.set('Свет и цвет перенесены. Проверь результат.')
 
@@ -423,8 +421,11 @@ class FolderController:
         if folder == self.scan.path.parent:
             messagebox.showinfo('Экспорт', 'Выбери отдельную папку, чтобы копии не попали в очередь.', parent=a.root)
             return
+        cached = None
+        if self.scan.states[self.frame] == 'ready':
+            cached = review.ActiveFrame(self.scan.path, self.stamp, self.frame, a._plan(export=True))
         def work(report):
-            return review.export_ready(selected, folder, mode, quality, report)
+            return review.export_ready(selected, folder, mode, quality, report, cached=cached)
         def finish(count):
             a.status_var.set(f'Сохранено готовых фото • {count} • {folder}')
         def confirm(extras):

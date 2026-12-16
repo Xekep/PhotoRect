@@ -3,6 +3,7 @@ import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from unittest.mock import patch
 import time
 import tkinter as tk
 from tkinter import filedialog, messagebox
@@ -12,6 +13,7 @@ import numpy as np
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import ai_pack
+import photo_core as pc
 import studio_ui
 from photo_cleaner import PhotoRectApp
 from photo_core import load_rgb,save_lossless,draw_strokes
@@ -68,6 +70,20 @@ def smoke():
         assert np.array_equal(result[mask==0],app.full_base[mask==0])
         assert result[155,220,0]>88
         app.view_repair('after')
+        with patch.object(ai_pack,'infer',wraps=ai_pack.infer) as infer:
+            app.tabs['ЧБ'].invoke()
+            app.look_buttons['portrait'].invoke()
+            wait()
+            app.view_repair('compare')
+            wait()
+            np.testing.assert_array_equal(app._before_tone(True),result)
+            np.testing.assert_array_equal(app._before_tone(False),result)
+            np.testing.assert_array_equal(app._plan(True).repaired(lambda _:None),
+                                          pc.adjust_photo(result,*app._tone()))
+            app.undo()
+            wait()
+            app.tabs['Ретушь'].invoke()
+            assert app.strokes and not infer.called
         filedialog.asksaveasfilename=lambda **kw:str(out)
         app.format_var.set(studio_ui.FORMATS['png'][0])
         app.save_image()
@@ -87,6 +103,15 @@ def smoke():
         app.auto_scratch()
         wait()
         assert app.auto_mask_full.any()
+        draft=app.auto_mask_full
+        app.tabs['ЧБ'].invoke()
+        app.look_buttons['film'].invoke()
+        wait()
+        assert app.auto_mask_full is draft and app._plan(export=True).mask is None
+        app.undo()
+        wait()
+        app.tabs['Очистка'].invoke()
+        assert app.auto_mask_full is draft
         assert app._plan(export=True).mask is None
         app.apply_defects.invoke()
         app.cancel_job.set()
@@ -110,6 +135,14 @@ def smoke():
         assert app.noise_level==35
         app.noise_var.set(60)
         assert '35%' in app.noise_note.cget('text') and app._plan(export=True).noise==35
+        prediction=app.filtered
+        app.apply_noise()
+        wait()
+        assert app.noise_level==60 and app.filtered is prediction
+        for mode in ('before','mask','compare','after'):
+            app.view_repair(mode)
+            wait()
+            assert app.filtered is prediction
         app.noise_reset.invoke()
         wait()
         assert app.noise_level==0 and app.noise_reset.instate(['disabled'])
@@ -118,7 +151,8 @@ def smoke():
         wait()
         app.apply_noise()
         wait()
-        assert app.filtered.ndim==2
+        assert app.filtered is prediction
+        assert app.filtered.ndim==3 and app.full_repaired.ndim==2
         app.save_image()
         wait()
         assert load_rgb(out).ndim==2

@@ -259,6 +259,11 @@ class GradePanel:
         channel=self.channel.get()
         if a.working_preview is not None:
             arr=a.working_preview
+            if a.show_repair_var.get() and not a.painting:
+                if a.full_repaired is not None:
+                    arr=a.full_repaired
+                elif a.preview_repaired is not None:
+                    arr=a.preview_repaired
             step=max(1,max(arr.shape)//500)
             sample=arr[::step,::step]
             vals=sample if sample.ndim==2 else (sample.mean(axis=2) if channel=='RGB' else sample[:,:, 'RGB'.index(channel)])
@@ -279,9 +284,7 @@ class GradePanel:
         data=a._edits()
         data.update(deepcopy(look))
         if a.light_strokes:data['light']['brush']=a.light_strokes
-        a._apply_edits(data)
-        a._invalidate_tone()
-        a._recompute_preview()
+        a.apply_look(data)
 
     def slot(self,name):
         a=self.app
