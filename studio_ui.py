@@ -419,7 +419,7 @@ def build(app,ratios):
                        highlightthickness=1,command=cmd)
         scale.pack(side='right',padx=(5,0),pady=5 if chip else 7)
         app.sliders.append(scale)
-        if cmd==app._tone_slider or var is app.face_strength:
+        if cmd==app._tone_slider or var is app.face_strength or var is app.scan_strength:
             # Keep one undo step for a complete drag, including the original mask.
             saved=None
             def begin(event):
@@ -771,6 +771,8 @@ def build(app,ratios):
     app.fade_reset.pack(side='right',fill='y',padx=(6,0))
     label(fade,'Свет и контраст. Действует и при\nобычном экспорте.','Muted.').pack(anchor='w',pady=2)
     final=group(finish,'ИИ-копия и экспорт всех')
+    app.scan_scale=slider(final,'Детали скана, %',app.scan_strength,0,100)
+    hint(app.scan_scale,'SCUNet снижает зерно, затем усиливается местный контраст. Начни с 60%.')
     app.face_scale=slider(final,'Все лица, %',app.face_strength,0,100)
     app.face_button=button(final,'Выбрать лица',app.choose_faces,photo=True)
     app.face_button.pack(fill='x',pady=2)
@@ -778,7 +780,7 @@ def build(app,ratios):
     check(final,'Увеличить ×2 • Real-ESRGAN',app.upscale_var,lambda:app.finish_flag('upscale',app.upscale_var))
     label(final,'GFPGAN может изменить черты лица.\nНоль отключает восстановление.','Muted.').pack(anchor='w',pady=5)
     app.finish_button=button(final,'Просмотр и сохранение',app.finish_copy,'Panel.Solid',
-                             'Выбери восстановление лиц, раскраску или увеличение, чтобы подготовить копию.')
+                             'Выбери один или несколько эффектов для ИИ-копии.')
     app.finish_button.pack(fill='x',pady=4)
     label(final,'При первом запуске загрузятся\nтолько выбранные модели.','Muted.').pack(anchor='w',pady=2)
     glare=group(repair,'Блики')

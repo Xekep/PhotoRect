@@ -437,7 +437,9 @@ def adjust_photo(image: np.ndarray, grayscale: bool | str | MonoSettings = False
     original=image
     opts=dict(light or {})
     grade=dict(opts.pop('grade',{}))
-    grade.pop('auto',None)
+    auto=grade.pop('auto',{})
+    lift=auto.get('strength',0) if auto.get('mode')=='rescue' else 0
+    ripple=grade.pop('ripple',0)
     color={k:grade.pop(k) for k in color_tools.COLOR if k in grade}
     if grayscale:opts.pop('spots',None)
     # Separate curves from global lighting, but keep one high precision LUT for
@@ -445,7 +447,7 @@ def adjust_photo(image: np.ndarray, grayscale: bool | str | MonoSettings = False
     spatial=bool(illumination or fade or opts.get('brush') or any(opts.get(k) for k in light_tools.CONTROLS))
     early={k:v for k,v in grade.items() if k in ('ev','warmth','tint')} if spatial else {}
     curves={k:v for k,v in grade.items() if k not in early}
-    key=(illumination,fade,opts,early)
+    key=(illumination,fade,opts,early,lift,ripple)
     color_key=(curves,color)
     valid=cache is not None and cache.source is original and key==cache.key
     if region is not None:
@@ -453,14 +455,14 @@ def adjust_photo(image: np.ndarray, grayscale: bool | str | MonoSettings = False
             image=cache.colored[region]
         elif valid and cache.lit is not None:
             image=_color(cache.lit[region],curves,color)
-        elif spatial:
+        elif spatial or lift or ripple:
             return None
         else:
             image=_color(original[region],curves,color)
     elif valid and cache.color_key==color_key and cache.colored is not None:
         image=cache.colored
     else:
-        lit=cache.lit if valid and cache.lit is not None else _lighting(image,illumination,fade,opts,early)
+        lit=cache.lit if valid and cache.lit is not None else _lighting(image,illumination,fade,opts,early,lift,ripple)
         image=_color(lit,curves,color)
         if cache is not None and original.nbytes<=96*1024**2:
             cache.source,cache.key=original,deepcopy(key)
@@ -482,7 +484,10 @@ def adjust_photo(image: np.ndarray, grayscale: bool | str | MonoSettings = False
     return result
 
 
-def _lighting(image,illumination,fade,options,early):
+def _lighting(image,illumination,fade,options,early,lift,ripple):
+    if lift or ripple:
+        from dark_scan import recover
+        image=recover(image,lift,ripple)
     if early:
         from grading import apply
         image=apply(image,early)
@@ -831,6 +836,9 @@ def _validate_edits(obj):
     if variants:
         from grade_ui import validate_look
         for look in variants.values():validate_look(look)
+    detail=obj.get('scan_strength',0)
+    if type(detail) is not int or not 0<=detail<=100:
+        raise ValueError('Неверная сила фильтра «Детали скана».')
     faces=obj.get('face_levels',[])
     if (not isinstance(faces,list) or len(faces)>500 or any(
             not isinstance(row,list) or len(row)!=3 or

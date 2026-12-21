@@ -432,7 +432,7 @@ class FolderController:
             if extras and not ai_pack.ready():
                 messagebox.showinfo('Финиш',ai_pack.INSTALL_NOTE,parent=a.root)
                 return
-            missing = sorted(key for key in extras if not ai_pack.extra_ready(key))
+            missing = ai_pack.missing_extras(extras)
             if missing and not messagebox.askokcancel('Дополнительные модели',
                     'Загрузить модели '+', '.join(missing)+' для готовых фото? До 1,5 ГБ.', parent=a.root):
                 return

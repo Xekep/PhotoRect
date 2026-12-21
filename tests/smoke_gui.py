@@ -104,6 +104,10 @@ with tempfile.TemporaryDirectory() as tmp:
     assert app.working_preview.ndim==3 and app.mix_scales[1].cget('state')=='disabled'
     assert app.tone_reset.instate(['disabled']) and app.light_reset.instate(['disabled'])
     assert app.fade_reset.instate(['disabled']) and app.finish_button.instate(['disabled'])
+    app.scan_strength.set(75)
+    assert app.finish_button.instate(['!disabled']) and app._edits()['scan_strength']==75
+    app.scan_strength.set(0)
+    assert app.finish_button.instate(['disabled'])
     app.upscale_var.set(True)
     assert app.finish_button.instate(['!disabled'])
     app.upscale_var.set(False)
@@ -806,6 +810,51 @@ with tempfile.TemporaryDirectory() as tmp:
     c=panel.color
     wait()
     assert c.apply_button.winfo_ismapped()
+    # "Before" shows the untouched rectified frame even with active tone edits.
+    c.modes.set('Тёмный скан')
+    c.apply_button.invoke()
+    wait()
+    assert app.grade['ripple']==82 and app.grade['auto']['mode']=='rescue'
+    assert c.scales['ripple'].winfo_ismapped()
+    app.view_buttons['before'].invoke()
+    wait()
+    assert app._is_before()
+    np.testing.assert_array_equal(app._render_right_array(app.working_preview),app.corrected_preview)
+    assert not np.array_equal(app.corrected_preview,app.working_preview)
+    assert app._plan(True).tone[-1]['grade']['ripple']==82
+    app.tabs['ЧБ'].invoke()
+    app.look_buttons['film'].invoke()
+    wait()
+    assert app.show_repair_var.get()
+    app.rotate(1)
+    app.view_buttons['before'].invoke()
+    wait()
+    for scale in (1,2):
+        app.zoom_var.set(f'{scale*100}%')
+        app._draw_right()
+        wait()
+        assert app._is_before() and app.full_rect is not None
+        _,_,_,x,y,_,_=app.right_mapping
+        pixels=photo_core.rotate_result(app.full_rect,1)
+        for i,j in [(3,5),(77,45)]:
+            actual=root.tk.call(str(app.right_image),'get',i*scale,j*scale)
+            np.testing.assert_array_equal(actual,pixels[y+j,x+i])
+    app.view_buttons['after'].invoke()
+    wait()
+    assert app.full_repaired.ndim==2
+    app.zoom_var.set('Вписать')
+    app.brightness_var.set(15)
+    app._tone_slider()
+    app.view_buttons['before'].invoke()
+    root.after(200,root.quit)
+    root.mainloop()
+    assert app._is_before()
+    app.rotate(-1)
+    app._apply_edits({})
+    app._recompute_preview()
+    app.tabs['Свет'].invoke()
+    wait()
+    print('Raw Before, edited After, pending slider, rotation, 100% and 200% OK')
     c.modes.current(4)
     c.apply_button.invoke()
     wait()

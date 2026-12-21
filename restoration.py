@@ -63,6 +63,65 @@ def denoise(image,strength,report):
     return mix_noise(image,ai_pack.infer('noise',image,report),strength)
 
 
+def scan_detail(image, strength, report):
+    """Estimate print detail at a fixed scale, then transfer luminance at native resolution."""
+    if not strength:
+        return image
+    from dark_scan import _gray
+    from light_tools import _blur
+    from photo_core import fit_image
+
+    small, _ = fit_image(image, 1856)
+    limit = np.iinfo(image.dtype).max
+    original = _gray(small.astype(np.float32)) / limit
+    if np.ptp(original) < .005:
+        return image
+    report('Детали скана • SCUNet')
+    clean = denoise(small, 100, report)
+    y = _gray(clean.astype(np.float32)) / limit
+    # Exclude isolated bright pinpoints from the contrast estimate.
+    median = cv2.medianBlur(y, 3)
+    a = cv2.GaussianBlur(median, (0, 0), .85)
+    unit = min(y.shape) / 1300
+    b = _blur(a, 3.5 * unit)
+    c = _blur(a, 14 * unit)
+    d = _blur(a, 62 * unit)
+    # Bound each band separately so strong contours do not get a wide bright rim.
+    delta = (.047 * np.tanh(22 * (a-b)) + .08 * np.tanh(9 * (b-c))
+             + .11 * np.tanh(4 * (c-d)))
+    delta += .095 * (.55 - _blur(a, 145 * unit)) + .16 * (a-.4) + .085 * (.96-a)**2
+    delta *= np.minimum(1, (1-a)*4) * np.minimum(1, a*6)
+    target = y + delta - .8 * np.maximum(0, y-median-.025)
+
+    # Sample both maps at the same pixel centres across strip boundaries.
+    h, w = image.shape[:2]
+    sy, sx = y.shape[0]/h, y.shape[1]/w
+    gradient = cv2.morphologyEx(median, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8))
+    flat = 1 / (1 + 120 * gradient**2)
+    maps = cv2.merge((original, target, flat))
+    out = np.empty_like(image)
+    for top in range(0, h, 256):
+        report(f'Детали скана • {top*100//h}%')
+        src = image[top:top+256].astype(np.float32) / limit
+        mat = np.float64([[sx, 0, (sx-1)/2], [0, sy, (top+.5)*sy-.5]])
+        sample = cv2.warpAffine(maps, mat, (w, len(src)),
+                                flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                                borderMode=cv2.BORDER_REPLICATE)
+        base, enhanced, smooth = cv2.split(sample)
+        # Keep high-frequency edges, attenuate residual grain on smooth paper.
+        residual = _gray(src) - base
+        # Tiny, much brighter samples on dark paper usually come from dust.
+        # Limit suppression to areas smooth at the scale of the print.
+        speck = np.clip((residual-.08)*7, 0, 1) * smooth
+        shift = enhanced - base - residual * np.maximum(.75/(1 + 120*residual**2), .84*speck)
+        if src.ndim == 3:
+            shift = np.clip(shift, -src.min(axis=2), 1-src.max(axis=2))[..., None]
+        else:
+            shift = np.clip(shift, -src, 1-src)
+        out[top:top+256] = np.rint((src + (strength/100)*shift) * limit)
+    return out
+
+
 def dust_mask(gray,sensitivity,report):
     """Small isolated impulses only. Reject texture, connected edges and lettering."""
     h,w = gray.shape
@@ -321,9 +380,10 @@ def restore_faces(image,strength,report):
     return out
 
 
-def finish_image(image,faces,color,upscale,report):
+def finish_image(image,faces,color,upscale,scan_strength,report):
     from photo_core import check_size
     if upscale:check_size(image.shape[1]*2,image.shape[0]*2)
+    if scan_strength:image=scan_detail(image,scan_strength,report)
     if faces:image=restore_faces(image,faces,report)
     if color:image=colorize(image,report)
     if upscale:image=ai_pack.infer('realesrgan',image,report)

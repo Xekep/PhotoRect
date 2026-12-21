@@ -5,12 +5,12 @@ import numpy as np
 from monochrome import BANDS, COLOR_MODES
 
 MODES = {'natural':'Естественный', 'faded':'Выцветшее фото', 'cast':'Цветовой налёт',
-         'dark':'Недоэкспонированное', 'archive':'ЧБ-архив'}
+         'dark':'Недоэкспонированное', 'archive':'ЧБ-архив', 'rescue':'Тёмный скан'}
 COLOR = ('saturation','vibrance','hsl')
 RANGES = {'ev':(-30,30,0), 'contrast':(60,150,100), 'shadows':(-100,100,0),
           'highlights':(-100,100,0), 'black':(0,125,0), 'white':(130,255,255),
           'warmth':(-150,150,0), 'tint':(-150,150,0),
-          'saturation':(-100,100,0), 'vibrance':(-100,100,0)}
+          'saturation':(-100,100,0), 'vibrance':(-100,100,0), 'ripple':(0,100,0)}
 DEFAULT = {k:r[2] for k,r in RANGES.items()}
 
 
@@ -18,6 +18,8 @@ def validate(data):
     for k in ('saturation','vibrance'):
         if type(data.get(k,0)) is not int or abs(data.get(k,0))>100:
             raise ValueError('Недопустимая насыщенность.')
+    if type(data.get('ripple',0)) is not int or not 0<=data.get('ripple',0)<=100:
+        raise ValueError('Недопустимая сила подавления ряби.')
     if 'hsl' in data:
         rows=data['hsl']
         if (not isinstance(rows,list) or len(rows)!=len(BANDS) or
@@ -27,8 +29,9 @@ def validate(data):
     if 'auto' not in data:return
     a=data['auto']
     def valid(values):
-        return (isinstance(values,dict) and values.keys()==RANGES.keys() and
-                all(type(values[k]) is int and lo<=values[k]<=hi for k,(lo,hi,_) in RANGES.items()))
+        # 3.2.0 auto presets predate the ripple control.
+        return (isinstance(values,dict) and values.keys() in (RANGES.keys(), RANGES.keys()-{'ripple'})
+                and all(type(v) is int and RANGES[k][0]<=v<=RANGES[k][1] for k,v in values.items()))
     if (not isinstance(a,dict) or a.get('mode') not in tuple(MODES)
             or type(a.get('strength')) is not int or not 0<=a['strength']<=100
             or a.get('original') not in tuple(COLOR_MODES)
@@ -44,8 +47,9 @@ def bounded(key,value):
 def blend(auto,strength,values):
     # Preserve edits made by hand after Auto, including when sliding back to zero.
     out={}
-    for k,base in auto['base'].items():
-        d=(auto['goal'][k]-base)/100
+    for k,default in DEFAULT.items():
+        base=auto['base'].get(k,default)
+        d=(auto['goal'].get(k,default)-base)/100
         offset=values[k]-round(base+d*auto['strength'])
         out[k]=bounded(k,round(base+d*strength)+offset)
     return out
@@ -65,6 +69,9 @@ def suggest(image,mode):
     lum=cv2.cvtColor(a,cv2.COLOR_RGB2GRAY) if rgb else a
     lo,p10,mid,p90,hi=np.percentile(lum,[.5,10,50,90,99.5])
     result=DEFAULT.copy()
+    if mode=='rescue':
+        result['ripple']=82
+        return result
     dark=mode=='dark'
     faded=mode=='faded'
     mono=mode=='archive' or not rgb

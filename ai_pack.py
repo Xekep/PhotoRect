@@ -176,6 +176,10 @@ def activate(root,report):
     SETTING.write_text(str(root.resolve()), encoding='utf8')
 
 
+def missing_extras(models):
+    return sorted(mode for mode in models if mode in EXTRA_MODELS and not extra_ready(mode))
+
+
 def extra_ready(mode):
     root=directory()
     return ready() and (root/EXTENSIONS).is_dir() and (root/(mode+'.pth')).is_file()

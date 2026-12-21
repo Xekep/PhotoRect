@@ -134,11 +134,11 @@ def test_export_ready_only_and_keep_existing_files(scan,tmp_path):
 
 def test_queue_checks_depth_and_only_approved_models(scan):
     project=single()
-    project.update(review_depth=16,face_strength=50,scan_frames=[
+    project.update(review_depth=16,face_strength=50,scan_strength=60,scan_frames=[
         {'turns':0}, {'turns':0,'edits':{'upscale':True}}])
     save(scan,project,['ready','work'])
     selected=[(scan,['ready','work'])]
-    assert review.check_export(selected,'png')=={'gfpgan'}
+    assert review.check_export(selected,'png')=={'gfpgan','noise'}
     with pytest.raises(ValueError,match='16 бит'):
         review.check_export(selected,'jpeg')
 

@@ -1,2 +1,2 @@
 """Release version shared by the UI and the desktop builds."""
-VERSION = '3.2.0'
+VERSION = '3.2.2'

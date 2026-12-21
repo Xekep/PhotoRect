@@ -1,6 +1,7 @@
 """Worker-side operations. No access to Tk variables, widgets or the event loop."""
 from dataclasses import dataclass, field
 from copy import copy
+from typing import NamedTuple
 from pathlib import Path
 import base64
 
@@ -56,11 +57,22 @@ def tone_settings(data):
     return (*tone, data['light']) if data.get('light') else tone
 
 
+class FinishOptions(NamedTuple):
+    faces: int | list
+    colorize: bool
+    upscale: bool
+    scan_strength: int
+
+    def models(self):
+        return {name for name, enabled in zip(('gfpgan', 'ddcolor', 'realesrgan', 'noise'), self) if enabled}
+
+
 def finish_options(data):
     faces = data.get('face_levels') or data.get('face_strength', 0)
     if isinstance(faces, list) and not any(row[2] for row in faces):
         faces = 0
-    return faces, data.get('colorize', False), data.get('upscale', False)
+    return FinishOptions(faces, data.get('colorize', False), data.get('upscale', False),
+                         data.get('scan_strength', 0))
 
 
 def render_frame(src, frame, factor, turns, edits, report, *, active_plan=None):

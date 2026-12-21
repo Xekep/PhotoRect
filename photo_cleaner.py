@@ -133,6 +133,7 @@ class PhotoRectApp:
         self.light_amount = tk.IntVar(value=-20)
         self.light_detail = tk.IntVar(value=45)
         self.face_levels = []
+        self.scan_strength = tk.IntVar(value=0)
         self.face_strength = tk.IntVar(value=0)
         self.colorize_var = tk.BooleanVar(value=False)
         self.upscale_var = tk.BooleanVar(value=False)
@@ -172,7 +173,7 @@ class PhotoRectApp:
         self._set_color_mode('color')
         self.noise_var.trace_add('write',lambda *_:self._sync_noise_ui())
         for var in (self.contrast_var,self.brightness_var,self.illumination_var,self.fade_var,
-                    self.face_strength,self.colorize_var,self.upscale_var,self.bw_strength,
+                    self.scan_strength,self.face_strength,self.colorize_var,self.upscale_var,self.bw_strength,
                     *self.light_vars.values(),*self.bw_mix):
             var.trace_add('write',self._sync_panel)
         self._sync_repair_ui()
@@ -379,6 +380,12 @@ class PhotoRectApp:
     def _prepare_zoom(self,repaired,anchor=None):
         if self.worker_busy:return
         plan=self._plan()
+        if self._is_before():
+            def ready(rect):
+                self.full_rect=rect
+                self._draw_right(anchor)
+            self._run('Увеличение',plan.geometry,ready)
+            return
         need_before=not repaired or (self.compare and not self._compare_original())
         cached=self.full_repaired if repaired else None
         def work(report):
@@ -501,7 +508,8 @@ class PhotoRectApp:
                     contrast=self.contrast_var.get(),brightness=self.brightness_var.get(),
                     illumination=self.illumination_var.get(),fade=self.fade_var.get(),
                     light=self._light_data(),variant=self.variant,variants=copy.deepcopy(self.variants),face_levels=copy.deepcopy(self.face_levels),
-                    face_strength=self.face_strength.get(),colorize=self.colorize_var.get(),
+                    scan_strength=self.scan_strength.get(),face_strength=self.face_strength.get(),
+                    colorize=self.colorize_var.get(),
                     upscale=self.upscale_var.get(),auto=self.auto_mask_enabled,
                     auto_approved=self.approve_auto_var.get(),sensitivity=self.sensitivity_var.get(),
                     lines=self.lines_var.get(),dust=self.dust_var.get(),ai_lines=self.ai_lines_var.get(),
@@ -542,6 +550,7 @@ class PhotoRectApp:
         self._load_tone(data)
         self.light_brush.set(False)
         self._set_face_levels(copy.deepcopy(data.get('face_levels',[])))
+        self.scan_strength.set(data.get('scan_strength',0))
         self.face_strength.set(data.get('face_strength',0))
         self.colorize_var.set(data.get('colorize',False))
         self.upscale_var.set(data.get('upscale',False))
@@ -570,7 +579,8 @@ class PhotoRectApp:
             self._stages=plan
         available=self._stages is not None and self._stages.restored is not None
         self.show_repair_var.set(data.get('show_repair',False) and (available or not self._needs_ai()))
-        self.show_mask_var.set(data.get('show_mask',True) and not self.show_repair_var.get())
+        self.show_mask_var.set((data.get('show_mask',True) or data.get('show_repair',False))
+                               and not self.show_repair_var.get())
 
     def _snapshot(self):
         return dict(candidates=self.border_candidates,index=self.candidate_index,cycles=self.edge_cycles.copy(),
@@ -895,18 +905,20 @@ class PhotoRectApp:
 
     def _tone_slider(self,*args):
         if self.src_full is None or self.worker_busy:return
+        if self._is_before():self.show_repair_var.set(True)
         self._invalidate_tone(drag=True)
         self.preview.drag()
         if self.preview_job is not None:self.root.after_cancel(self.preview_job)
-        self.preview_job=self.root.after(135,self._tone_changed)
+        self.preview_job=self.root.after(135,self._tone_changed,False)
 
-    def _tone_changed(self):
+    def _tone_changed(self,editing=True):
         if self.src_full is None:return
         if self.worker_busy:
-            self.preview_job=self.root.after(100,self._tone_changed)
+            self.preview_job=self.root.after(100,self._tone_changed,editing)
             return
         if self.preview_job is not None:self.root.after_cancel(self.preview_job)
         self.preview_job=None
+        if editing and self._is_before():self.show_repair_var.set(True)
         self._invalidate_tone()
         self._recompute_preview(tone_only=True)
         if not self.worker_busy:self.preview.schedule()
@@ -1546,7 +1558,7 @@ class PhotoRectApp:
         light=any(v.get() for v in self.light_vars.values())
         mono=self.color_mode!='color' and (self.bw_strength.get()!=100 or any(v.get() for v in self.bw_mix))
         faces=any(row[2] for row in self.face_levels) if self.face_levels else self.face_strength.get()
-        finish=faces or self.colorize_var.get() or self.upscale_var.get()
+        finish=faces or self.scan_strength.get() or self.colorize_var.get() or self.upscale_var.get()
         for control,enabled in ((self.tone_reset,tone!=(100,0,0)),(self.light_reset,light),
                                 (self.bw_reset,mono),(self.fade_reset,self.fade_var.get()),
                                 (self.finish_button,finish),(self.glare_check,self.glare_aligned is not None)):
@@ -1662,12 +1674,20 @@ class PhotoRectApp:
         self.view_repair('mask')
         self.status_var.set('Обведи объект. Мазок сразу войдёт в экспорт. Нажми «После» для просмотра.')
 
+    def _is_before(self):
+        return not (self.show_repair_var.get() or self.show_mask_var.get() or self.painting)
+
     def _compare_original(self):
+        if not (self.noise_level or self.strokes or self.auto_mask_enabled or self.glare_enabled):
+            return True
         return self.tool_page.get() in ('Свет','ЧБ') or (self.tool_page.get()=='Обработка' and self.color_mode!='color')
 
     def view_repair(self,mode):
         if self.worker_busy:return
         self.compare=mode=='compare'
+        if mode=='before':
+            self.preview.cancel()
+            self.status_var.set('До • исходный кадр без обработки. В экспорт войдут все применённые правки.')
         if self.compare:
             stage='коррекции света и цвета' if self._compare_original() else 'ретуши'
             self.status_var.set(f'Слева — до {stage}, справа — после. Тащи разделитель мышью.')
@@ -1731,6 +1751,7 @@ class PhotoRectApp:
         return self._preview_input
 
     def _render_right_array(self,arr):
+        if self._is_before():return display_rgb(self.corrected_preview)
         if self.side_editor and self.side_editor.drag is not None:
             return display_rgb(arr)
         auto=self._auto_for_shape(arr.shape[:2])
@@ -1766,7 +1787,7 @@ class PhotoRectApp:
                     original=self._before_tone(True) if self._compare_original() else self.working_preview
                     before=rotate_result(display_rgb(original),self.rotate_count)
                     arr[:,:cut]=before[:,:cut]
-                if self.grading.enabled() and self.grading.clip.get():
+                if not self._is_before() and self.grading.enabled() and self.grading.clip.get():
                     from grading import clipping
                     arr=clipping(arr)
                 self._fit_canvas(c,arr,'right')
@@ -1774,11 +1795,14 @@ class PhotoRectApp:
                 # At 100%/200% paint and inspect pixels at actual export resolution.
                 repaired=self.show_repair_var.get() and not self.painting
                 if self.active_corner is not None or self.active_curve is not None:
-                    self._fit_canvas(c,display_rgb(rotate_result(self.working_preview,self.rotate_count)),'right')
+                    drag_image=self.corrected_preview if self._is_before() else self.working_preview
+                    self._fit_canvas(c,display_rgb(rotate_result(drag_image,self.rotate_count)),'right')
                     return
                 need_before=not repaired or (self.compare and not self._compare_original())
                 missing=(need_before and self.full_base is None) or (repaired and self.full_repaired is None)
-                if missing and not self.preview.can_crop(repaired):
+                if self._is_before():
+                    missing=self.full_rect is None
+                if missing and (self._is_before() or not self.preview.can_crop(repaired)):
                     self._prepare_zoom(repaired,anchor)
                     return
                 base=self.full_rect
@@ -1789,7 +1813,8 @@ class PhotoRectApp:
                     (w,h),(cw,ch),zoom,self.zoom_center,anchor)
                 x,y,rw,rh=result_viewport(base.shape,(sx,sy,tw,th),self.rotate_count)
                 region=np.s_[y:y+rh,x:x+rw]
-                crop=display_rgb(rotate_result(self.preview.crop(region,repaired),self.rotate_count))
+                pixels=base[region] if self._is_before() else self.preview.crop(region,repaired)
+                crop=display_rgb(rotate_result(pixels,self.rotate_count))
                 if self.show_mask_var.get():
                     auto=self.auto_mask_full[y:y+rh,x:x+rw] if (
                         self.auto_mask_enabled and self.auto_mask_full is not None) else None
@@ -1807,7 +1832,7 @@ class PhotoRectApp:
                               else self.preview.crop(region,False))
                     before=display_rgb(rotate_result(original,self.rotate_count))
                     crop[:,:cut]=before[:,:cut]
-                if self.grading.enabled() and self.grading.clip.get():
+                if not self._is_before() and self.grading.enabled() and self.grading.clip.get():
                     from grading import clipping
                     crop=clipping(crop)
                 dw,dh=tw*zoom,th*zoom
@@ -2357,15 +2382,14 @@ class PhotoRectApp:
 
     def finish_copy(self):
         if self.worker_busy or self.src_full is None:return
-        strength,color,upscale=finish_options(self._edits())
-        choices={'gfpgan':strength,'ddcolor':color,'realesrgan':upscale}
-        if not any(choices.values()):
+        options=finish_options(self._edits())
+        if not any(options):
             self.status_var.set('Выбери улучшение для ИИ-копии или экспортируй фото обычной кнопкой.')
             return
         if not ai_pack.ready():
             messagebox.showinfo('Финиш',ai_pack.INSTALL_NOTE,parent=self.root)
             return
-        missing=[k for k,v in choices.items() if v and not ai_pack.extra_ready(k)]
+        missing=ai_pack.missing_extras(options.models())
         if missing and not messagebox.askokcancel('Дополнительные модели',
              'Загрузить модели '+', '.join(missing)+' и их зависимости? До 1,5 ГБ. Фото останется на компьютере.',
              parent=self.root):return
@@ -2374,12 +2398,14 @@ class PhotoRectApp:
         cached=self.full_repaired if (not self.auto_mask_enabled or self.approve_auto_var.get()) else None
         def work(report):
             base=cached if cached is not None else plan.repaired(report)
-            result=restoration.finish_image(rotate_result(base,turns),strength,color,upscale,report)
+            base=rotate_result(base,turns)
+            before=display_rgb(fit_image(base,760)[0])
+            result=restoration.finish_image(base,*options,report)
             preview=display_rgb(fit_image(result,760)[0])
-            return result,preview
+            return result,preview,before
         def finish(pair):
             if cached is None:self._cache_export(plan)
-            image,preview=pair
+            image,preview,before=pair
             h,w=image.shape[:2]
             dialog=tk.Toplevel(self.root)
             dialog.title(f'ИИ-копия • {w} × {h}')
@@ -2393,6 +2419,11 @@ class PhotoRectApp:
             view=ttk.Label(dialog,image=photo)
             view.image=photo
             view.pack()
+            original=ImageTk.PhotoImage(Image.fromarray(before).resize((photo.width(),photo.height())),master=dialog)
+            compare=tk.BooleanVar(master=dialog)
+            ttk.Checkbutton(footer,text='До ИИ',variable=compare,
+                            command=lambda:view.configure(image=original if compare.get() else photo)
+                            ).pack(side='left',padx=6)
             def save():
                 mode,_=self._format()
                 quality=self.quality_var.get()
@@ -2471,12 +2502,12 @@ class PhotoRectApp:
         frames=self._scan_frames()
         n=len(frames)
         choices=[finish_options(edits.get(i,{})) for i in range(n)]
-        extras=[key for j,key in enumerate(('gfpgan','ddcolor','realesrgan')) if any(row[j] for row in choices)]
+        extras={model for options in choices for model in options.models()}
         if extras:
             if not ai_pack.ready():
                 messagebox.showinfo('Финиш',ai_pack.INSTALL_NOTE,parent=self.root)
                 return
-            missing=[key for key in extras if not ai_pack.extra_ready(key)]
+            missing=ai_pack.missing_extras(extras)
             if missing and not messagebox.askokcancel('Дополнительные модели',
                  'Загрузить модели '+', '.join(missing)+' для выбранных фото? До 1,5 ГБ.',parent=self.root):
                 return

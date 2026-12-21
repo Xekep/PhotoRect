@@ -19,7 +19,7 @@ class ColorPanel:
 
         def row(parent):
             r=ttk.Frame(parent)
-            r.pack(fill='x',pady=3)
+            r.pack(fill='x',pady=2)
             return r
 
         def slider(parent,key,label,lo,hi):
@@ -48,10 +48,11 @@ class ColorPanel:
         self.modes.bind('<<ComboboxSelected>>',lambda _:self.apply())
         slider(self.auto,'strength','Сила, %',0,100)
         for i,(k,label) in enumerate(zip(ct.RANGES,('Экспозиция EV','Контраст','Тени','Света',
-                'Чёрная точка','Белая точка','Теплее','Оттенок','Насыщенность','Красочность'))):
+                'Чёрная точка','Белая точка','Теплее','Оттенок','Насыщенность','Красочность','Подавить рябь'))):
             if i in (0,6):
                 ttk.Frame(self.auto,style='Rule.TFrame',height=1).pack(fill='x',pady=5)
             slider(self.auto,k,label,*ct.RANGES[k][:2])
+        hint(self.scales['ripple'],'Сглаживает зерно и цветную рябь перед осветлением. Проверяй мелкие детали при 100%.')
         hint(self.scales['vibrance'],'Усиливает прежде всего приглушённые цвета.')
         r=row(self.auto)
         button(r,'Сравнить',lambda:a.view_repair('compare' if not a.compare else 'after'),
@@ -152,6 +153,9 @@ class ColorPanel:
         self.set_values(goal)
         self.panel.sync()
         a._tone_changed()
+        if mode=='rescue':
+            a.status_var.set('Тёмный скан • настрой силу осветления и подавление ряби. Проверь детали при 100%.')
+            return
         a.status_var.set(ct.MODES[mode]+' • Скорректируй ползунки или сравни результат.')
 
     def slide(self,key):

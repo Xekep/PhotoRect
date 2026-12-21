@@ -30,7 +30,7 @@ class Preview:
     def _small(self):
         self.quick=None
         a=self.app
-        if a.worker_busy or a.corrected_preview is None or a.painting:return
+        if a.worker_busy or a.corrected_preview is None or a.painting or a._is_before():return
         if a.zoom_var.get()!='Вписать':
             # Keep the real viewport and cursor mapping even during a drag.
             if a.full_rect is not None and self.can_crop(a.show_repair_var.get()):
@@ -99,7 +99,7 @@ class Preview:
     def _start(self):
         a=self.app
         self.timer=None
-        if a.worker_busy or a.src_full is None or a.painting or a.side_editor:return
+        if a.worker_busy or a.src_full is None or a.painting or a.side_editor or a._is_before():return
         if self.thread is not None:
             self.timer=a.root.after(80,self._start)
             return

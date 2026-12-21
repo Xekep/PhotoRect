@@ -204,7 +204,7 @@ def check_export(selected, mode):
             raise ValueError(f'{path.name} • Для 16 бит выбери PNG, TIFF или JPEG без потерь.')
         for state, edit in zip(states, edits_by_index(data)):
             if state == 'ready':
-                extras.update(k for k, v in zip(('gfpgan','ddcolor','realesrgan'), finish_options(edit)) if v)
+                extras.update(finish_options(edit).models())
     return extras
 
 

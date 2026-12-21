@@ -17,7 +17,7 @@ def change(before,after):
                       ('brightness','Яркость'),('illumination','Ровный свет'),('fade','Выцветание'),
                       ('strokes','Ретушь'),('auto_approved','Применение очистки'),('auto','Поиск дефектов'),
                       ('noise','Шумоподавление'),('ratio','Пропорции'),('face_levels','Лица'),
-                      ('face_strength','Лица'),('colorize','Колоризация'),('upscale','Увеличение')]:
+                      ('scan_strength','Детали скана'),('face_strength','Лица'),('colorize','Колоризация'),('upscale','Увеличение')]:
         if a.get(key)!=b.get(key):return title
     return 'Редактирование'
 

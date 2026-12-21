@@ -265,7 +265,7 @@ class GradePanel:
             c.create_line(w*n/4,0,w*n/4,h,fill=p.line)
         channel=self.channel.get()
         if a.working_preview is not None:
-            arr=a.working_preview
+            arr=a.corrected_preview if a._is_before() else a.working_preview
             if a.show_repair_var.get() and not a.painting:
                 if a.full_repaired is not None:
                     arr=a.full_repaired
